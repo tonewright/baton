@@ -184,7 +184,41 @@ pub struct CheckedEdit(
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("EXCHANGE", CONTRACT)?;
     module.add("GROUP_PLANS", 1)?;
+    module.add("COORDINATED_EDITS", 1)?;
+    module.add_class::<ReadGuard>()?;
+    module.add_function(wrap_pyfunction!(read_guard, module)?)?;
     module.add_class::<CheckedEdit>()
+}
+
+#[pyclass(frozen)]
+struct ReadGuard(Snapshot);
+
+#[pyfunction]
+fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
+    let s = copy(data)?;
+    s.validate().map_err(diagnostic)?;
+    if s.evaluated {
+        return Err(diagnostic(Error(
+            "evaluated",
+            "guard the original source".into(),
+        )));
+    }
+    Ok(ReadGuard(s))
+}
+
+#[pymethods]
+impl ReadGuard {
+    fn check(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        let current = copy(data)?;
+        current.validate().map_err(diagnostic)?;
+        if self.0 != current {
+            return Err(diagnostic(Error(
+                "stale",
+                "source changed, repeat review".into(),
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[pymethods]

@@ -402,8 +402,12 @@ recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
 import runpy
 transactions = runpy.run_path(str(Path(__file__).with_name("transactions.py")))
+other = transactions["foreign"](home)
 for low in (False, True):
-    transactions["structure"](baton.Adapter(native, low_memory=low), fixture, rig, weights, refused)
+    adapter = baton.Adapter(native, low_memory=low)
+    transactions["structure"](adapter, fixture, rig, weights, refused)
+    transactions["batch"](adapter, fixture, rig, weights, other)
+    transactions["grouped_batch"](adapter, fixture, rig, weights)
 if "--memory" in sys.argv:
     import runpy
     scripts = Path(__file__).parent

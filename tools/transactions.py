@@ -66,3 +66,186 @@ def structure(adapter, fixture, rig, weights, refused):
     with patch.object(baton, "_append", collide):
         refused("rollback_failed", adapter.apply, mesh, plan)
     assert list(mesh.vertex_groups.keys()) == ["tip", "tip.001"]
+
+def foreign(home):
+    # A second loaded library has an independent frozen edit type.
+    import importlib.util
+    import shutil
+    path = home / "second.pyd"
+    shutil.copyfile(native.__file__, path)
+    spec = importlib.util.spec_from_file_location("second.tonewright_probe_v1", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert module.EXCHANGE == native.EXCHANGE and module.CheckedEdit is not native.CheckedEdit
+    return module
+
+
+def failure(code, fn, *args, **kwargs):
+    try:
+        fn(*args, **kwargs)
+    except baton.BatchError as exc:
+        assert exc.args[0] == exc.result.code == code, exc.result
+        return exc.result
+    raise AssertionError(f"expected {code}")
+
+
+def batch(adapter, fixture, rig, weights, other):
+    assert native.COORDINATED_EDITS == native.GROUP_PLANS == 1
+    source = fixture(rig)
+    data = adapter.capture(source)
+    guard = adapter.guard(data)
+    guards = [(source, guard)]
+    data["weights"][0] = 0  # must not mutate evidence
+    meshes = [fixture(rig) for _ in range(3)]
+    def items():
+        return [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
+
+    plans = items()
+    original = weights(meshes[0])
+    def mask(mesh, value):
+        mesh.vertex_groups["mask"].add((0,), value, "REPLACE")
+
+    with patch.object(baton, "_write") as writer:
+        mask(meshes[2], 0.75)
+        r = failure("stale", adapter.apply_many, plans, guards=guards)
+        assert r.index == 2 and r.statuses == ("untouched",) * 3
+        mask(meshes[2], 0.125)
+        r = failure("alias", adapter.apply_many, [plans[0], plans[0]])
+        assert r.index == 1
+        failure("alias", adapter.apply_many, plans, guards=[(meshes[1], guard)])
+        twin = other.prepare(adapter.capture(meshes[2]))[0]
+        failure("edit_type", adapter.apply_many, plans[:2]+[(meshes[2], twin)])
+        failure("guard_type", adapter.apply_many, plans, guards=[(source, other.read_guard(adapter.capture(source)))])
+        writer.assert_not_called()
+
+    write = baton._write
+    for inverse in (False, True):
+        if inverse:
+            assert adapter.apply_many(plans, guards=guards).statuses == ("applied",) * 3
+        initial = [weights(m) for m in meshes]
+        method = adapter.revert_many if inverse else adapter.apply_many
+        for stop in range(3):
+            calls = []
+            def interrupt(ob, runs):
+                calls.append(ob)
+                if len(calls) == stop + 1:
+                    write(ob, runs[:2])
+                    raise RuntimeError("interrupted")
+                write(ob, runs)
+            with patch.object(baton, "_write", interrupt):
+                r = failure("rolled_back", method, plans, guards=guards)
+            assert calls == meshes[:stop+1] + meshes[:stop+1][::-1]
+            assert r.index == stop and r.statuses == ("restored",)*(stop+1) + ("untouched",)*(2-stop)
+            assert [weights(m) for m in meshes] == initial
+    assert adapter.revert_many(plans, guards=guards).statuses == ("restored",) * 3
+    assert all(weights(m) == original for m in meshes)
+
+    def late(ob, runs):
+        write(ob, runs)
+        if ob == meshes[0]:
+            mask(source, 0.875)
+    with patch.object(baton, "_write", late):
+        r = failure("rolled_back", adapter.apply_many, plans, guards=guards)
+    assert r.cause[0] == "stale" and r.guard_index == 0 and r.index == 1
+    assert weights(source)[0]["mask"] == 0.875
+    mask(source, 0.125)
+
+    def final(ob, runs):
+        write(ob, runs)
+        if ob == meshes[2]:
+            mask(meshes[0], 0.75)
+    with patch.object(baton, "_write", final):
+        r = failure("rollback_failed", adapter.apply_many, plans)
+    assert r.index == 0 and r.statuses == ("conflicted", "restored", "restored"), r
+    assert weights(meshes[0])[0]["mask"] == 0.75
+    mask(meshes[0], 0.125)
+    adapter.revert(*plans[0])
+
+    def external(ob, runs):
+        write(ob, runs[:1])
+        ob.vertex_groups["root"].add((0,), 0.875, "REPLACE")
+        raise RuntimeError("unattributed write")
+    with patch.object(baton, "_write", external):
+        r = failure("rollback_failed", adapter.apply_many, plans)
+    assert r.statuses == ("unknown","untouched","untouched")
+    assert weights(meshes[0])[0]["root"] == 0.875
+    meshes[0] = fixture(rig)
+    plans = items()
+
+    calls = []
+    def reenter(ob, runs):
+        calls.append(ob)
+        write(ob, runs)
+        if len(calls) == 1:
+            try:
+                baton.Adapter(other).apply(ob, twin)
+            except ValueError as exc:
+                assert exc.args[0] == "nested"
+            else:
+                raise AssertionError("nested transaction")
+        if len(calls) == 3:
+            raise RuntimeError("recover")
+        if len(calls) == 5:
+            mask(meshes[2], 0.875)
+    with patch.object(baton, "_write", reenter):
+        r = failure("rollback_failed", adapter.apply_many, plans)
+    assert r.statuses == ("restored","restored","conflicted"), r
+    assert weights(meshes[2])[0]["mask"] == 0.875
+    mask(meshes[2], 0.125)
+
+    def lost(ob, runs):
+        write(ob, runs)
+        if ob == meshes[1]:
+            bpy.data.objects.remove(ob, do_unlink=True)
+    with patch.object(baton, "_write", lost):
+        r = failure("rollback_failed", adapter.apply_many, plans)
+    assert r.statuses == ("restored", "unknown", "untouched"), r
+    assert weights(meshes[0]) == original
+
+def grouped_batch(adapter, fixture, rig, weights):
+    meshes = [fixture(rig) for _ in range(3)]
+    plans = []
+    for m in meshes:
+        m.vertex_groups.remove(m.vertex_groups["tip"])
+        m.vertex_groups.active_index = 1
+        m.vertex_groups["mask"].lock_weight = True
+        plans.append((m,native.append(adapter.capture(m), [(2,"tip")], True)))
+
+    def state():
+        return [(weights(m), tuple((g.name, g.lock_weight) for g in m.vertex_groups),
+                 m.vertex_groups.active_index) for m in meshes]
+
+    original = state()
+    write = baton._write
+    for undo in (False, True):
+        method = adapter.revert_many if undo else adapter.apply_many
+        initial = state()
+        for stop in range(3):
+            calls = []
+            def interrupt(ob, runs):
+                calls.append(ob)
+                write(ob, runs)
+                if len(calls) == stop + 1:
+                    raise RuntimeError("interrupt structural plan")
+            with patch.object(baton,"_write",interrupt):
+                r = failure("rolled_back", method, plans)
+            assert r.index == stop and state() == initial, r
+        method(plans)
+    assert state() == original
+
+    # A real depsgraph handler changing the just-created group invalidates
+    # the structural plan. Recovery must leave that group alone.
+    changed = []
+    def rename(scene, dg):
+        groups = meshes[1].vertex_groups
+        if not changed and "tip" in groups:
+            changed.append(True)
+            groups["tip"].name = "external"
+    handlers = bpy.app.handlers.depsgraph_update_post
+    handlers.append(rename)
+    try:
+        r = failure("rollback_failed", adapter.apply_many, plans)
+        assert r.statuses == ("restored","unknown","untouched"), r
+        assert changed and "external" in meshes[1].vertex_groups
+    finally:
+        handlers.remove(rename)

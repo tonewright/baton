@@ -3,6 +3,7 @@
 # Adapted in December 2026 from stringwright's blender/skins.py for deform-layer and corner reads.
 """Embed beside the consumer's __init__.py. All RNA access is synchronous."""
 from array import array
+from typing import NamedTuple
 import threading
 import weakref
 
@@ -13,6 +14,7 @@ import numpy as np
 CONTRACT = 1
 CHECKED_INVERSE = 1
 GROUP_PLANS = 1
+COORDINATED_EDITS = 1
 
 
 def _main():
@@ -162,7 +164,7 @@ def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=T
 # Only synchronous main-thread writes may set this journal. Keep packed
 # columns intact and materialize an interrupted prefix only on failure.
 _journal = None
-_busy = False
+_BUSY = '_baton_active_transaction'
 
 
 def _write(ob, runs):
@@ -194,6 +196,7 @@ class Adapter:
     def __init__(self, native, *, low_memory=False):
         if getattr(native, "EXCHANGE", None) != CONTRACT or not isinstance(getattr(native, "CheckedEdit", None), type):
             raise ValueError("version", "install the matching native wheel and adapter together")
+        self._native = native
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
 
@@ -211,30 +214,66 @@ class Adapter:
 
     def preflight(self, ob, edit, direction="apply"):
         """Check the exact write precondition without changing memberships."""
-        undo = self._plan(edit, direction)
-        _single(self, ob, edit, undo, True)
+        _run(self, [(ob, edit)], (), direction, dry=True)
+
+    def guard(self, data):
+        """Freeze the exchange data used for review, before releasing the input."""
+        _main()
+        return self._native.read_guard(data)
 
     def apply(self, ob, edit):
         """Check, apply and verify a single plan on the main thread."""
-        _single(self, ob, edit, self._plan(edit, "apply"), False)
+        self.apply_many([(ob, edit)])
 
     def revert(self, ob, edit):
         """Require the full expected result before restoring the original."""
-        _single(self, ob, edit, self._plan(edit, "revert"), False)
+        self.revert_many([(ob, edit)])
+
+    def apply_many(self, items, *, guards=()):
+        """Apply ordered (object, edit) pairs or raise BatchError with recovery detail."""
+        return _run(self, items, guards, "apply")
+
+    def revert_many(self, items, *, guards=()):
+        """Check every after state before restoring the targets in the given order."""
+        return _run(self, items, guards, "revert")
+
+
+class BatchResult(NamedTuple):
+    """Statuses in input order. Index is zero-based, cause is (code, detail)."""
+    code: str
+    statuses: tuple
+    index: int | None = None
+    cause: tuple | None = None
+    guard_index: int | None = None
+    recovery: tuple = ()
+
+
+class BatchError(ValueError):
+    """Compatible with ValueError(code, detail), with a structured result."""
+    def __init__(self, result):
+        self.result = result
+        detail = result.cause[1]
+        if result.code == "rollback_failed":
+            detail = f"inspect targets before continuing ({detail}, {result.recovery})"
+        elif result.code == "rolled_back":
+            detail = f"original state restored after {detail}"
+        super().__init__(result.code, detail)
 
 
 # VertexGroup has no session UID. Its address can be immediately recycled.
 # Invalidate delayed structural inverses on any observed target update.
 _receipts = weakref.WeakKeyDictionary()
+_in_flight = set()
 
 
 def _invalidate(scene, depsgraph):
     if not _receipts:
-        bpy.app.handlers.depsgraph_update_post.remove(_invalidate)
         return
     dirty = {update.id.original.session_uid for update in depsgraph.updates}
     for edit, (ids, _) in list(_receipts.items()):
-        if dirty.intersection(ids):
+        # A palette change tags unrelated objects as well. Within one
+        # transaction these plans have explicit live checks at every boundary.
+        if edit not in _in_flight and dirty.intersection(ids):
             _receipts.pop(edit, None)
 
 
@@ -369,29 +408,118 @@ class _Step:
             self.resize(False)
 
 
-def _single(adapter, ob, edit, undo, dry):
-    global _busy
-    if _busy:
-        raise ValueError("nested", "finish the current edit first")
-    _busy = True
+def _diagnostic(exc):
+    if isinstance(exc, ValueError) and len(exc.args) == 2:
+        return exc.args
+    return "transaction", f"{type(exc).__name__}: {exc}"
+
+
+def _recover(steps, statuses, started, completed):
+    errors = []
+
+    def fail(i, exc, uncertain):
+        code, detail = _diagnostic(exc)
+        statuses[i] = "conflicted" if not uncertain and code == "stale" else "unknown"
+        errors.append((i, code, detail))
+
+    for i in reversed(range(started)):
+        step = steps[i]
+        try:
+            bpy.context.view_layer.update()
+            step.restore(i < completed)
+            bpy.context.view_layer.update()
+            step.verify(step.undo, initial=True)
+            statuses[i] = "restored"
+        except BaseException as exc:
+            fail(i, exc, i >= completed)
+    # A later recovery or graph handler may have changed an earlier restoration.
+    for i in range(started):
+        if statuses[i] == "restored":
+            try:
+                steps[i].verify(steps[i].undo)
+            except BaseException as exc:
+                fail(i, exc, False)
+    return tuple(errors)
+
+
+def _unique(seen, ob):
     try:
-        step = _Step(adapter, ob, edit, undo)
+        _original(ob, "MESH", check_layer=False)
+        ids = ob.session_uid, ob.data.session_uid
+    except (ReferenceError, AttributeError) as exc:
+        raise ValueError("capture", "refresh the mesh and rig") from exc
+    if seen.intersection(ids):
+        raise ValueError("alias", "object or mesh repeats in batch inputs")
+    seen.update(ids)
+
+
+def _run(adapter, items, guards, direction, dry=False):
+    _main()
+    # Share the main-thread exclusion across independently vendored adapters.
+    thread = threading.main_thread()
+    if hasattr(thread, _BUSY):
+        raise ValueError("nested", "finish the current edit first")
+    setattr(thread, _BUSY, True)
+    try:
+        return _transaction(adapter, tuple(items), tuple(guards), direction, dry)
+    finally:
+        _in_flight.clear()
+        delattr(thread, _BUSY)
+
+
+def _transaction(adapter, items, guards, direction, dry):
+    statuses = ["untouched"] * len(items)
+    steps = []
+    index = guard_index = None
+    started = completed = 0
+
+    def sources():
+        nonlocal guard_index
+        for guard_index, (ob, guard) in enumerate(guards):
+            if type(guard) is not adapter._native.ReadGuard:
+                raise ValueError("guard_type", "use this module's immutable read guard")
+            guard.check(capture(ob, low_memory=adapter._low_memory, _refresh=False))
+        guard_index = None
+
+    try:
+        if not items:
+            raise ValueError("empty", "choose at least one target")
+        for index, (ob, edit) in enumerate(items):
+            steps.append(_Step(adapter, ob, edit, adapter._plan(edit, direction)))
+        # Flush graph callbacks once per boundary. No further graph update
+        # between checking dependencies and touching the current target.
         bpy.context.view_layer.update()
-        step.begin()
+        seen = set()
+        for index, step in enumerate(steps):
+            _unique(seen, step.ob)
+        index = None
+        for guard_index, (ob, _) in enumerate(guards):
+            _unique(seen, ob)
+        sources()
+        for index, step in enumerate(steps):
+            step.begin()
         if dry:
             return
-        try:
+        _in_flight.update(step.edit for step in steps if step.names)
+        for index, step in enumerate(steps):
+            if len(steps) > 1 or guards:
+                bpy.context.view_layer.update()
+                sources()
+                step.verify(step.undo)
+            started += 1
             step.write()
             bpy.context.view_layer.update()
-            step.verify(not undo, initial=True)
-        except BaseException as exc:
-            try:
-                bpy.context.view_layer.update()
-                step.restore(False)
-                bpy.context.view_layer.update()
-                step.verify(undo, initial=True)
-            except BaseException as recovery:
-                raise ValueError("rollback_failed", f"inspect weights before continuing ({exc}, {recovery})") from recovery
-            raise ValueError("rolled_back", f"original weights restored after {exc}") from exc
-    finally:
-        _busy = False
+            step.verify(not step.undo, initial=True)
+            completed += 1
+            statuses[index] = "restored" if step.undo else "applied"
+        if len(steps) > 1 or guards:
+            bpy.context.view_layer.update()
+            sources()
+            for index, step in enumerate(steps):
+                step.verify(not step.undo)
+        return BatchResult("ok", tuple(statuses))
+    except BaseException as exc:
+        cause = _diagnostic(exc)
+        errors = _recover(steps, statuses, started, completed)
+        code = ("rollback_failed" if errors else "rolled_back") if started else cause[0]
+        raise BatchError(BatchResult(code, tuple(statuses), index, cause, guard_index, errors)) from exc
