@@ -124,21 +124,23 @@ the detail. Let unexpected Python exceptions propagate to your error handler.
 | `rolled_back` | Report the failed write. Baton verified the original exchanged state. |
 | `rollback_failed` | Stop further writes. Preserve the error and inspect the scene for partial changes. |
 
-The plan guards **one target**. If the operation reads a second mesh, retain
-its revision and recheck it before committing the target. Guard any other
+Each plan guards one target. For a second mesh or multiple writes, use
+[owned guards and coordinated edits](TRANSACTIONS.md). Guard any other
 inputs the [contract](CONTRACT.md) omits. Discard outstanding plans across
 file loads, module reloads and undo or redo. Your operator must provide undo
 for successful writes. Test handlers that could change the scene during a call.
 
 ## Reproduce the profiles
 
-Run the two modes separately after building the probe. Neither sets a timing threshold.
+Run the modes separately after building the probe. None sets a timing threshold.
 
 ```powershell
 python tools/check.py --profile $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
+python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
 
 `--profile` adds [50k and 100k varied skins](PERFORMANCE.md).
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.
+`--batch-profile` measures three targets and one guarded source per reader.

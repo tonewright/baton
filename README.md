@@ -49,14 +49,17 @@ Capture and application run on Blender's main thread. The Rust operation can
 release the GIL once it owns the data.
 
 **Current scope** · Each edit targets one editable single-user mesh with
-one Armature modifier and existing groups. Evaluated meshes are read-only.
+one Armature modifier. Evaluated meshes are read-only. You can coordinate
+several edits, guard a shared source and explicitly plan new groups.
+Group creation and removal require an unbroken record of group ownership.
 The Windows x64 probe has passed on Blender 4.5.9 LTS and 5.1.2.
-Successful operator undo and invalidation of additional inputs belong to the host.
+Successful operator undo and checks of inputs outside the contract belong to the host.
 
 | Task | Start here |
 | --- | --- |
 | Build and run the offline Blender probe | [Run the probe](docs/INTEGRATION.md#run-the-probe) |
 | Write a native operation and handle errors | [Integration guide](docs/INTEGRATION.md#embed-baton) · [Rust module](example/src/lib.rs) |
+| Apply or revert several edits together | [Transactions, guards and structural limits](docs/TRANSACTIONS.md) |
 | Interpret topology, units and sparse weights | [Exchange contract](docs/CONTRACT.md) |
 | Ship independent extensions in one process | [Module coexistence](example/COEXISTENCE.md) |
 | Check failure cases and limitations | [Verification](docs/VERIFICATION.md) |

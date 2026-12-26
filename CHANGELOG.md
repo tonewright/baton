@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Added public preflight, checked Revert, coordinated weight edits and owned
+  read guards. Failures report individual target states and recovery details.
+- Added explicit append-only group plans and optional original vertex selection
+  evidence. See [transaction limits and migration](docs/TRANSACTIONS.md).
+
 ## 0.1.0 — 2026-12-26
 
 First source release for Blender extension authors.

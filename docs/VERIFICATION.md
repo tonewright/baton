@@ -12,6 +12,7 @@ profile for each run. These checks use synthetic data.
 | [Contract](../tests/contract.rs) and [recovery](../tests/recovery.rs) | Invalid geometry, sparse merge, protected groups and rollback of interrupted batches |
 | [Package](../tools/test_package.py) | ZIP contents, native DLL match, license texts, ABI tag, wheel metadata and RECORD hashes |
 | [Live Blender](../tools/live.py) | Ownership, refusals, both membership readers, checked write and recovery |
+| [Coordinated transactions](../tools/transactions.py) | Three-target failures and inverses, source and selection invalidation, structural ownership, nested edits, foreign module, graph callbacks and recovery conflicts |
 | [Varied weights](PERFORMANCE.md) | 50k and 100k vertices, packed writes, independent readback after interruption |
 | [Memory](MEMORY.md) | Layered meshes up to 200k vertices, shape keys and process memory |
 
@@ -86,7 +87,7 @@ separate allocation probe. No pass criterion uses elapsed time.
 
 ## Before production adoption
 
-Exercise two-input invalidation in the host, decide its group creation and skinning
+Exercise the host's additional dependencies, decide its group creation and skinning
 policy and integrate successful edits with interactive undo. Test handler reentrancy,
 file reload and real asset sizes before interactive use. No write
 correspondence for evaluated meshes is implemented. No UI, production assets,

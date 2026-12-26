@@ -88,8 +88,8 @@ No weight pruning, normalization, storage limit or game rule is implied.
    memberships, units, transforms, binding and ordered topology. Writes require editable,
    single-user mesh data without overrides. Only addressed pairs change.
 5. The adapter reads the result back and checks the full expected snapshot. On an exception
-   or mismatch it checks the target again, allowing weight differences only, applies the
-   inverse and verifies the entire original snapshot. A lost target or failed recovery
+   or mismatch it checks the exact state explained by completed writes before recovery.
+   The inverse must restore the entire original snapshot. A lost target or failed recovery
    reports `rollback_failed`. Stop and inspect the scene because partial changes may remain.
 
 Errors carry `Error(code, detail)` in Rust and `ValueError(code, detail)` in Python.
@@ -99,7 +99,8 @@ Handle `exc.args[0]` programmatically and show the detail. Examples include `dty
 restores memberships and weights, without promising original internal entry order.
 
 Equality covers the exchanged state at check time. Identical restored state is accepted.
-Drop plans across file loads, undo/redo and module reloads. No locks, transaction journal
-or isolation from reentrant handlers exist. The adapter does not track arbitrary modifier
+Drop plans across file loads, undo/redo and module reloads. The adapter rejects nesting
+and keeps an in-memory write journal. See [coordinated transactions](TRANSACTIONS.md)
+for ownership, selection and recovery limits. The adapter does not track arbitrary modifier
 stacks, pose settings or other uncaptured dependencies. A product using those inputs must
 guard them separately. UI undo for a successful operator belongs to the host.
