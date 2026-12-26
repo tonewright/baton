@@ -1,0 +1,10 @@
+schema_version = "1.0.0"
+id = "baton_probe"
+name = "Baton Probe"
+version = "0.1.0"
+tagline = "Exercise a synthetic Blender skin edit"
+maintainer = "Tonewright"
+type = "add-on"
+blender_version_min = "4.5.0"
+platforms = ["windows-x64"]
+license = ["SPDX:GPL-3.0-or-later"]

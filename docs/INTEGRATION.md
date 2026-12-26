@@ -1,0 +1,144 @@
+# Integrating Baton
+
+Use the Rust crate on its own for snapshot validation and edit planning.
+For Blender, compile it into your extension's native module and ship the
+matching Python adapter alongside your add-on. Users install one extension.
+
+## Run the probe
+
+Use Windows x64, Rust 1.95 or later with the `x86_64-pc-windows-msvc` target
+and MSVC build tools, and 64-bit CPython 3.11 or later on `PATH`. The host
+scripts use the standard library. The adapter runs inside Blender with its
+bundled Python and NumPy.
+
+From the checkout root, fetch the locked dependencies once if the Cargo cache
+is empty. Packaging and the Blender runs work offline after this step.
+
+```powershell
+cargo fetch --locked --target x86_64-pc-windows-msvc
+```
+
+Set `BLENDER_45` and `BLENDER_51` to the full paths of the two Blender
+executables. In PowerShell, run
+
+```powershell
+python tools/package.py
+python tools/test_package.py
+python tools/check.py $env:BLENDER_45 $env:BLENDER_51
+```
+
+[The builder](../tools/package.py) writes `dist/baton_probe.zip`. The
+[runner](../tools/check.py) installs that ZIP into a new temporary profile
+under `.work` for each executable. It creates separate resource, config,
+script, extension and data directories before launching Blender with factory
+startup, offline mode and automatic script execution disabled. The probe
+has no panel. Look for `Baton live checks passed` once per Blender version.
+
+The [fixture](../tools/live.py) creates a quad, a rig and four groups. Bone
+order is `root, helper, tip`. Group order is `tip, mask, root, helper`.
+On vertex 2 the probe changes the following weights.
+
+| Group | Before | After |
+| --- | ---: | ---: |
+| tip | 0.25 | 0.75 |
+| mask | 0.125 | 0.125 |
+| root | 0.75 | 0.25 |
+| helper | absent | absent |
+
+The test replays the plan, expects `stale` and prepares a fresh swap to
+restore the original. It also interrupts writes and verifies recovery.
+
+## Embed Baton
+
+### 1. Choose a module name and pin the source
+
+For a consumer crate next to the Baton checkout, start with these entries.
+
+```toml
+[lib]
+name = "my_skin_v1"
+crate-type = ["cdylib"]
+
+[dependencies]
+baton = { path = "../baton", features = ["python"] }
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+```
+
+Pin the checkout and [adapter](../python/baton.py) to the same full commit.
+Use a consumer-specific extension ID, wheel distribution, import package
+and PyO3 module name. Match the library name to the `#[pymodule]` function.
+See [coexistence](../example/COEXISTENCE.md) before shipping a second module.
+
+### 2. Prepare an edit in Rust
+
+Follow the [complete native module](../example/src/lib.rs). Call
+`baton::python::register(m)?` once inside your module initializer. Register
+your own `prepare` function and expose your product API version.
+
+1. Accept the captured dictionary as `&Bound<'_, PyAny>`. Use
+   `baton::python::copy(data)?` while attached to Python. Keep the buffers
+   stable until this returns. Each numeric column is copied into Rust.
+2. Move the owned snapshot into `data.py().detach(move || …)`. Start with
+   `snapshot.validate()?`. No Python buffer, object or Blender handle is
+   needed in this closure. Detaching releases the GIL. The call stays synchronous.
+3. Use `world_positions()?` for Z-up metres and `vertex_triangles()?` for
+   vertex triples. Match each group to its optional `Group::bone` row.
+   Choose how to handle missing groups, non-deforming bones and normalization.
+4. Emit one `Change` per affected vertex and group. `None` removes an entry,
+   `Some(0.0)` preserves a zero. Wrap `Edit::new(snapshot, changes)?` in
+   `baton::python::CheckedEdit`. Map errors with `baton::python::diagnostic`.
+   The probe adds two timing values to its return tuple for measurement.
+
+### 3. Package and apply
+
+Copy `baton.py` beside [your extension initializer](../example/__init__.py).
+Build the native wheel and list its relative path in the Blender manifest.
+The [example manifest](../example/blender_manifest.toml) gets its `wheels`
+entry at build time. Keep these versions independent.
+
+| Version | What it selects |
+| --- | --- |
+| `cp311-abi3-win_amd64` | CPython stable ABI floor and platform for the probe wheel |
+| `CONTRACT` / `EXCHANGE` | Snapshot and edit representation checked by the adapter |
+| `native.API` | Your product's functions and return values, checked by your extension |
+| Consumer crate version | Probe wheel version |
+| Blender manifest version | Installable extension version |
+
+Check your API at registration. Create `baton.Adapter(native)` or
+`baton.Adapter(native, low_memory=True)` once and use that instance for both
+`capture(mesh)` and `apply(mesh, edit)` on the main thread. Use the original
+mesh object in Object Mode. `capture(mesh, evaluated=True)` is for inspection.
+See [the exact input requirements](CONTRACT.md#identity-and-space).
+
+## Handle failures
+
+For a Baton `ValueError(code, detail)`, branch on `exc.args[0]` and show
+the detail. Let unexpected Python exceptions propagate to your error handler.
+
+| Code | Suggested response |
+| --- | --- |
+| `version`, `contract`, `edit_type` | Check the adapter, wheel and module identity. Restart Blender after replacing a DLL. |
+| `dtype`, `shape`, `layout` | Fix the producer against the [numeric columns](CONTRACT.md#numeric-columns). |
+| `mode`, `binding`, `readonly`, `protected` | Fix object state or revise the edit's destinations before trying again. |
+| `stale` | Discard the plan, recapture inputs and repeat review. |
+| `rolled_back` | Report the failed write. Baton verified the original exchanged state. |
+| `rollback_failed` | Stop further writes. Preserve the error and inspect the scene for partial changes. |
+
+The plan guards **one target**. If the operation reads a second mesh, retain
+its revision and recheck it before committing the target. Guard any other
+inputs the [contract](CONTRACT.md) omits. Discard outstanding plans across
+file loads, module reloads and undo or redo. Your operator must provide undo
+for successful writes. Test handlers that could change the scene during a call.
+
+## Reproduce the profiles
+
+Run the two modes separately after building the probe. Neither sets a timing threshold.
+
+```powershell
+python tools/check.py --profile $env:BLENDER_45 $env:BLENDER_51
+python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
+```
+
+`--profile` adds [50k and 100k varied skins](PERFORMANCE.md).
+`--memory` launches a new process per [mesh and membership reader](MEMORY.md)
+and records Windows process counters through checked application.

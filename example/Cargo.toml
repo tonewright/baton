@@ -1,0 +1,16 @@
+[package]
+name = "baton-probe"
+description = "Synthetic Blender extension for exercising the Baton bridge"
+rust-version = "1.95"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+publish = false
+
+[lib]
+name = "tonewright_probe_v1"
+crate-type = ["cdylib"]
+
+[dependencies]
+baton = { path = "..", features = ["python"] }
+pyo3 = { version = "0.30", features = ["abi3-py311"] }

@@ -1,0 +1,211 @@
+# SPDX-FileCopyrightText: 2026 stringwright
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Adapted in December 2026 from stringwright's blender/skins.py for deform-layer and corner reads.
+"""Embed beside the consumer's __init__.py. All RNA access is synchronous."""
+from array import array
+import threading
+
+import bmesh
+import bpy
+import numpy as np
+
+CONTRACT = 1
+
+
+def _main():
+    if threading.current_thread() is not threading.main_thread():
+        raise ValueError("thread", "run the Blender adapter on the main thread")
+
+
+def _matrix(value):
+    return tuple(map(tuple, value))
+
+
+def _read(rows, field, width=1, dtype=np.intc):
+    # Blender expects C int on Windows, where int32 can export C long.
+    data = np.empty(len(rows) * width, dtype=dtype)
+    if data.size:
+        rows.foreach_get(field, data)
+    return data if width == 1 else data.reshape(-1, width)
+
+
+def _indices(mesh, name, domain, kind, rows, field, width):
+    # The built-in attribute storage supports a direct bulk copy on both hosts.
+    attr = mesh.attributes.get(name)
+    if (attr is not None and attr.domain == domain and attr.data_type == kind
+            and len(attr.data) == len(rows)):
+        return _read(attr.data, "value", width)
+    return _read(rows, field, width)
+
+
+def _columns(vertices, layer=None):
+    offsets, members, weights = array("i", [0]), array("i"), array("f")
+    member, weight, end = members.append, weights.append, offsets.append
+    for index, vertex in enumerate(vertices):
+        if vertex.index != index:
+            raise ValueError("identity", f"unexpected deform vertex at {index}")
+        if layer is None:
+            row = [(g.group, g.weight) for g in vertex.groups]
+        else:
+            row = vertex[layer].items()
+        row.sort()
+        for group, value in row:
+            member(group)
+            weight(value)
+        end(len(members))
+    if not members:
+        # Empty array.array can export an unaligned sentinel address on CPython 3.11.
+        return offsets, np.empty(0, np.intc), np.empty(0, np.float32)
+    return offsets, members, weights
+
+
+def _memberships(mesh, low_memory):
+    if low_memory:
+        return _columns(mesh.vertices)
+    # BMDeformVert.items reads each variable-length row in C. Never write the
+    # temporary BMesh back or assume its face/loop order matches the original.
+    bm = bmesh.new(use_operators=False)
+    try:
+        bm.from_mesh(mesh, face_normals=False, vertex_normals=False, use_shape_key=False)
+        if len(bm.verts) != len(mesh.vertices):
+            raise ValueError("identity", "deform layer vertex count changed while reading mesh")
+        layer = bm.verts.layers.deform.active
+        if layer is None:
+            return (np.zeros(len(mesh.vertices) + 1, np.intc),
+                    np.empty(0, np.intc), np.empty(0, np.float32))
+        return _columns(bm.verts, layer)
+    finally:
+        bm.free()
+
+
+def _original(ob, kind, *, check_layer=True):
+    if ob is None or ob.type != kind or ob.data is None:
+        raise ValueError("identity", f"choose a {kind} object with data")
+    if ob.is_evaluated or ob.data.is_evaluated or ob.original != ob or ob.data.original != ob.data:
+        raise ValueError("evaluated", "pass the original object, use evaluated=True for inspection")
+    if ob.mode != "OBJECT" or ob.data.is_editmode:
+        raise ValueError("mode", f"return {ob.name} to Object Mode")
+    if check_layer and bpy.context.view_layer.objects.get(ob.name) != ob:
+        raise ValueError("identity", f"include {ob.name} in the active view layer")
+
+
+def _capture(ob, evaluated, writing, low_memory):
+    # Never carry a caller's evaluated RNA handle across a depsgraph update.
+    _original(ob, "MESH", check_layer=False)
+    bpy.context.view_layer.update()
+    _original(ob, "MESH")
+    if writing and (ob.data.users != 1 or not ob.is_editable or not ob.data.is_editable
+                    or ob.override_library or ob.data.override_library):
+        raise ValueError("readonly", "choose a single-user editable local mesh")
+    mods = [m for m in ob.modifiers if m.type == "ARMATURE"]
+    if len(mods) != 1:
+        raise ValueError("armature", "use exactly one Armature modifier")
+    mod = mods[0]
+    if not mod.use_vertex_groups or mod.use_bone_envelopes or mod.vertex_group or not mod.show_viewport:
+        raise ValueError("binding", "enable vertex groups and viewport, disable envelopes and modifier mask")
+    rig = mod.object
+    _original(rig, "ARMATURE")
+    binding = repr((mod.persistent_uid, mod.use_deform_preserve_volume, mod.use_multi_modifier))
+    scene = bpy.context.scene
+    ids = tuple(x.session_uid for x in (scene, ob, ob.data, rig, rig.data))
+    scale = scene.unit_settings.scale_length if scene.unit_settings.system != "NONE" else 1.0
+
+    bones, palette = [], {}
+    for bone in rig.data.bones:
+        if bone.name in palette:
+            raise ValueError("ambiguous", f"duplicate bone {bone.name!r}")
+        parent = None
+        if bone.parent:
+            parent = palette.get(bone.parent.name)
+            if parent is None:
+                raise ValueError("parent", f"missing earlier parent for {bone.name}")
+        palette[bone.name] = len(bones)
+        bones.append((bone.name, parent, bone.use_deform, _matrix(bone.matrix_local), bone.length))
+
+    source = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()) if evaluated else ob
+    mesh = source.data
+    groups = []
+    for group in source.vertex_groups:
+        if group.index != len(groups):
+            raise ValueError("identity", f"unexpected group index for {group.name}")
+        groups.append((group.name, palette.get(group.name), group.lock_weight))
+    mesh.calc_loop_triangles()
+    faces = np.empty(len(mesh.polygons) + 1, dtype=np.intc)
+    if len(mesh.polygons):
+        mesh.polygons.foreach_get("loop_start", faces[:-1])
+    faces[-1] = len(mesh.loops)
+    offsets, members, weights = _memberships(mesh, low_memory)
+    return dict(contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated, metres_per_unit=scale,
+                mesh_world=_matrix(source.matrix_world), rig_world=_matrix(rig.matrix_world),
+                bones=bones, groups=groups,
+                positions=_read(mesh.vertices, "co", 3, np.float32),
+                edges=_indices(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2),
+                face_offsets=faces,
+                corners=_indices(mesh, ".corner_vert", "CORNER", "INT", mesh.loops, "vertex_index", 1),
+                triangles=_read(mesh.loop_triangles, "loops", 3),
+                offsets=offsets, members=members, weights=weights)
+
+
+def capture(ob, *, evaluated=False, low_memory=False, _writing=False):
+    """Read original base geometry or inspect a modifier result with no write correspondence."""
+    _main()
+    try:
+        return _capture(ob, evaluated, _writing, low_memory)
+    except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
+        raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
+
+
+def _write(ob, runs):
+    for index, value, raw in runs:
+        group = ob.vertex_groups[index]
+        vertices = memoryview(raw).cast("i")
+        if value is None:
+            group.remove(vertices)
+        elif isinstance(value, bytes):
+            add = group.add
+            for vertex, weight in zip(vertices, memoryview(value).cast("f"), strict=True):
+                add((vertex,), weight, "REPLACE")
+        else:
+            group.add(vertices, value, "REPLACE")
+
+
+class Adapter:
+    """Bind the vendored script to one consumer's extension module."""
+
+    def __init__(self, native, *, low_memory=False):
+        if getattr(native, "EXCHANGE", None) != CONTRACT or not isinstance(getattr(native, "CheckedEdit", None), type):
+            raise ValueError("version", "install the matching native wheel and adapter together")
+        self._edit_type = native.CheckedEdit
+        self._low_memory = low_memory
+
+    def capture(self, ob, *, evaluated=False):
+        """Use the same membership reader as preflight, readback and rollback."""
+        return capture(ob, evaluated=evaluated, low_memory=self._low_memory)
+
+    def apply(self, ob, edit):
+        """Synchronous main-thread transaction. Raise ValueError(code, detail) on refusal."""
+        _main()
+        if type(edit) is not self._edit_type:
+            raise ValueError("edit_type", "prepare the edit with this extension's native module")
+        _apply(ob, edit, self._low_memory)
+
+
+def _apply(ob, edit, low_memory):
+    def current():
+        return capture(ob, _writing=True, low_memory=low_memory)
+
+    batches = getattr(edit, "packed", edit.batches)
+    forward = batches(False)
+    inverse = batches(True)
+    edit.check(current(), False)
+    try:
+        _write(ob, forward)
+        edit.check(current(), True)
+    except BaseException as exc:
+        try:
+            edit.check_target(current())
+            _write(ob, inverse)
+            edit.check(current(), False)
+        except BaseException as recovery:
+            raise ValueError("rollback_failed", f"inspect weights before continuing ({exc}, {recovery})") from recovery
+        raise ValueError("rolled_back", f"original weights restored after {exc}") from exc

@@ -1,0 +1,47 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Profile setup adapted in December 2026 from stringwright's tools/check_standalone.py.
+"""Install the ZIP and test it inside a fresh offline profile per executable."""
+import argparse
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def verify(blender, home, profile, case=None):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("BLENDER_", "PYTHON"))}
+    env["BLENDER_USER_RESOURCES"] = str(home)
+    for name in ("CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
+        folder = home / name.lower()
+        folder.mkdir()
+        env["BLENDER_USER_" + name] = str(folder)
+    env.update(TEMP=str(home), TMP=str(home))
+    base = [blender, "--factory-startup", "--offline-mode", "--disable-autoexec"]
+    subprocess.run([*base, "--command", "extension", "install-file", "--repo", "user_default",
+                    ROOT / "dist/baton_probe.zip"], env=env, cwd=home, check=True, timeout=120)
+    options = ["--memory", case] if case else (["--profile"] if profile else [])
+    subprocess.run([*base, "--background", "--addons", "bl_ext.user_default.baton_probe",
+                    "--python-exit-code", "1", "--python", ROOT / "tools/live.py",
+                    "--", *options],
+                   env=env, cwd=home, check=True, timeout=600 if options else 180)
+    if not (home / "passed").is_file():
+        raise RuntimeError("Blender did not complete the probe")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--profile", action="store_true", help="also measure larger varied skins")
+    mode.add_argument("--memory", action="store_true", help="profile Windows process memory in separate runs")
+    parser.add_argument("blender", type=Path, nargs="+")
+    scratch = ROOT / ".work"
+    scratch.mkdir(exist_ok=True)
+    args = parser.parse_args()
+    for exe in args.blender:
+        cases = ("plain", "layers", "keys100", "keys")
+        runs = [f"{case}-{reader}" for case in cases for reader in ("bmesh", "direct")]
+        for case in runs if args.memory else (None,):
+            with tempfile.TemporaryDirectory(dir=scratch) as home:
+                verify(exe.resolve(strict=True), Path(home), args.profile, case)

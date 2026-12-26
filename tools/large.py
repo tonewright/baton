@@ -1,0 +1,153 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Profile the installed probe in the same isolated process as the live checks."""
+from statistics import median
+from time import perf_counter
+import tracemalloc
+from unittest.mock import patch
+
+import bpy
+import numpy as np
+from bl_ext.user_default import baton_probe as probe
+from bl_ext.user_default.baton_probe import baton, native
+
+
+def grid(rig, width, height, levels):
+    n = width * height
+    data = bpy.data.meshes.new("Grid")
+    points = [(i % width, i // width, 0) for i in range(n)]
+    faces = [(i, i+1, i+width+1, i+width) for i in range(n-width) if (i+1) % width]
+    data.from_pydata(points, [], faces)
+    data.update()
+    mesh = bpy.data.objects.new("Grid", data)
+    bpy.context.collection.objects.link(mesh)
+    mesh.modifiers.new("Skin", "ARMATURE").object = rig
+    tip, mask, root, helper = [mesh.vertex_groups.new(name=name)
+                               for name in ("tip", "mask", "root", "helper")]
+    mask.add(list(range(n)), 0.125, "REPLACE")
+    helper.add(list(range(0, n, 2)), 0.25, "REPLACE")
+    expected = np.full((n, 4), -1, np.float32)
+    expected[:, 1] = 0.125
+    expected[::2, 3] = 0.25
+    # Scramble the order and use binary fractions to permit exact comparison.
+    for i in range(n):
+        weight = ((i * 40503 + 19) % levels) / (levels * 2)
+        if i % 13:
+            tip.add((i,), weight, "REPLACE")
+            expected[i, 0] = weight
+        if i % 17:
+            root.add((i,), 1 - weight, "REPLACE")
+            expected[i, 2] = 1 - weight
+    return mesh, expected
+
+
+def verify(data, expected):
+    rows, groups = np.nonzero(expected >= 0)
+    np.testing.assert_array_equal(data["members"], groups)
+    np.testing.assert_array_equal(data["weights"], expected[rows, groups])
+    np.testing.assert_array_equal(data["offsets"], np.searchsorted(rows, np.arange(len(expected)+1)))
+
+
+def sample(mesh):
+    times = {}
+
+    def timed(key, method):
+        def run(*args, **kwargs):
+            start = perf_counter()
+            result = method(*args, **kwargs)
+            times[key] = times.get(key, 0.) + perf_counter() - start
+            return result
+        return run
+
+    with patch.object(baton, "_memberships", timed("sparse", baton._memberships)):
+        data = timed("capture", baton.capture)(mesh)
+    plan, times["convert"], times["transfer"] = native.prepare(data)
+    with (patch.object(baton, "capture", timed("recapture", baton.capture)),
+          patch.object(baton, "_write", timed("write", baton._write))):
+        timed("apply", probe.adapter.apply)(mesh, plan)
+    times["other_apply"] = times["apply"] - times["recapture"] - times["write"]
+    return data, times
+
+
+def batch_storage(plan):
+    # Exclude tracing overhead from all stage measurements. Keep both
+    # directions live, as the adapter does before it attempts a write.
+    batches = getattr(plan, "packed", plan.batches)
+    tracemalloc.start()
+    try:
+        forward, inverse = batches(False), batches(True)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    print("Forward / inverse runs", len(forward), len(inverse), "traced peak bytes", peak)
+
+
+def partial_write(mesh, original, adapter=probe.adapter):
+    plan = native.prepare(adapter.capture(mesh))[0]
+    last = len(original) - 1
+    mask = mesh.vertex_groups["mask"]
+    mask.add((last,), 0.5, "REPLACE")
+    with patch.object(baton, "_write") as writer:
+        try:
+            adapter.apply(mesh, plan)
+        except ValueError as exc:
+            assert exc.args[0] == "stale", exc
+        else:
+            raise AssertionError("accepted stale last vertex")
+        writer.assert_not_called()
+    mask.add((last,), 0.125, "REPLACE")
+
+    write = baton._write
+    calls = []
+
+    def interrupt(target, runs):
+        calls.append(1)
+        if len(calls) == 2:
+            return write(target, runs)
+        for group, values, ids in runs:
+            if isinstance(values, bytes):
+                cut = len(ids) // 8 * 4
+                assert 0 < cut < len(ids) == len(values)
+                write(target, [(group, values[:cut], ids[:cut])])
+                first = memoryview(ids).cast("i")[0]
+                assert target.vertex_groups[group].weight(first) != original[first, group]
+                raise RuntimeError("interrupted inside packed replacements")
+        raise AssertionError("expected at least one packed column")
+
+    with patch.object(baton, "_write", interrupt):
+        try:
+            adapter.apply(mesh, plan)
+        except ValueError as exc:
+            assert exc.args[0] == "rolled_back" and "interrupted inside" in exc.args[1], exc
+        else:
+            raise AssertionError("expected interruption")
+    assert len(calls) == 2
+    # Check against RNA itself so the recovery oracle is independent of capture.
+    actual = np.full_like(original, -1)
+    for v in mesh.data.vertices:
+        for g in v.groups:
+            actual[v.index, g.group] = g.weight
+    np.testing.assert_array_equal(actual, original)
+
+
+def profile(rig):
+    for width, height, levels in ((250, 200, 256), (400, 250, 131072)):
+        mesh, original = grid(rig, width, height, levels)
+        swapped = original[:, [2, 1, 0, 3]]
+        samples = []
+        for i in range(4):
+            data, times = sample(mesh)
+            verify(data, swapped if i % 2 else original)
+            if i:
+                samples.append(times)
+        restored = baton.capture(mesh)
+        verify(restored, original)
+        distinct = sum(np.unique(col[col >= 0]).size for col in original[:, [0, 2]].T)
+        print("Profile", len(original), "vertices", len(data["weights"]), "memberships",
+              distinct, "distinct group/value pairs, median ms",
+              {k: round(median(s[k] for s in samples)*1000, 3) for k in samples[0]}, flush=True)
+        batch_storage(native.prepare(restored)[0])
+        if levels > len(original):
+            partial_write(mesh, original)
+        data_block = mesh.data
+        bpy.data.objects.remove(mesh, do_unlink=True)
+        bpy.data.meshes.remove(data_block)

@@ -1,0 +1,85 @@
+# Native memory on layered skins
+
+Windows x64, 2026-12-26. [Run the packaged checks](INTEGRATION.md#run-the-probe)
+with `--memory`. Each combination of Blender version, mesh and reader gets
+a fresh offline process and profile. Each value below is a single observation.
+Memory and elapsed time vary with allocator reuse and system load.
+
+## Choosing a reader
+
+Use `baton.Adapter(native)` when latency matters most. For less temporary
+storage use `baton.Adapter(native, low_memory=True)` and call that instance's
+`capture` and `apply`. Both calls then read vertex groups directly from Blender
+one vertex at a time. This avoids copying the rest of the mesh into a BMesh
+on initial capture, preflight, readback and recovery. No scene-size threshold
+selects a reader automatically. The tradeoff depends on the layers, number of
+live snapshots and available memory.
+
+## Measurements
+
+All memory figures are MiB. Paired values show **BMesh → direct**.
+Peak commit and peak working set include Blender, Python, the extension and the
+loaded scene. Added commit subtracts private usage at the ready point from peak
+commit through checked application, separately for each run. The first BMesh
+column shows the change in private usage across the first `from_mesh` call.
+
+| Blender | Grid and layers | First BMesh | Peak commit | Added commit | Peak working set |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 4.5.9 | 200k plain | 106.4 | 488.5 → 391.7 | 214.8 → 117.1 | 465.9 → 375.1 |
+| 4.5.9 | 200k layers | 191.1 | 622.8 → 444.7 | 307.6 → 130.3 | 599.4 → 422.9 |
+| 4.5.9 | 100k keys | 125.1 | 559.3 → 397.6 | 226.9 → 68.2 | 544.0 → 384.6 |
+| 4.5.9 | 200k keys | 276.2 | 910.6 → 561.9 | 470.0 → 120.5 | 883.8 → 538.6 |
+| 5.1.2 | 200k plain | 115.4 | 568.7 → 476.0 | 219.6 → 127.6 | 471.6 → 379.9 |
+| 5.1.2 | 200k layers | 182.4 | 715.6 → 537.9 | 301.9 → 129.7 | 612.9 → 439.0 |
+| 5.1.2 | 100k keys | 133.3 | 656.1 → 490.2 | 230.9 → 65.2 | 561.9 → 399.4 |
+| 5.1.2 | 200k keys | 279.2 | 1010.8 → 655.2 | 476.7 → 122.3 | 901.6 → 553.9 |
+
+The first BMesh load cost and the following times are in milliseconds. Capture
+includes that first load in the BMesh run. Application includes two more full
+captures, validation, writes and verification. These timings include
+instrumentation. Use [the timing profiles](PERFORMANCE.md) for repeated samples.
+
+| Blender | Grid and layers | First BMesh load | Capture | Checked apply |
+| --- | --- | ---: | ---: | ---: |
+| 4.5.9 | 200k plain | 47.8 | 241.9 → 428.8 | 780.2 → 1186.6 |
+| 4.5.9 | 200k layers | 85.6 | 292.8 → 418.1 | 924.1 → 1165.6 |
+| 4.5.9 | 100k keys | 54.5 | 167.1 → 204.8 | 480.3 → 583.5 |
+| 4.5.9 | 200k keys | 130.2 | 372.9 → 481.3 | 1049.1 → 1454.6 |
+| 5.1.2 | 200k plain | 57.4 | 291.7 → 415.0 | 906.8 → 1169.4 |
+| 5.1.2 | 200k layers | 81.9 | 291.2 → 433.6 | 839.7 → 1202.8 |
+| 5.1.2 | 100k keys | 59.2 | 180.2 → 245.8 | 472.5 → 598.0 |
+| 5.1.2 | 200k keys | 123.4 | 365.4 → 469.1 | 1080.2 → 1275.6 |
+
+## Scope and limits
+
+- [The benchmark](../tools/memory.py) uses the [varied skin generator](../tools/large.py)
+  with 500 × 400 or 500 × 200 vertices. The `layers` fixture adds two UV maps,
+  point vectors, edge and face integers, and floating-point corner colors.
+  The `keys` fixture includes those layers, Basis and 24 additional shape keys.
+  The `plain` fixture has the same skin without
+  the extra layers.
+- The ready point follows fixture construction, dependency graph update,
+  tessellation, layer fingerprinting and Python garbage collection. The test
+  reads Windows `GetProcessMemoryInfo` with `PROCESS_MEMORY_COUNTERS_EX`.
+  It records private usage, peak commit and working set figures at ready,
+  capture, preparation and application. The Python input is released after
+  preparation. The peak covers a single successful transaction, ending before
+  independent verification and fault injection.
+- The counters include native allocations and retained allocator pages.
+  They cannot isolate the Rust heap or attribute every committed page to
+  BMesh. The first load delta measures process growth while making the copy.
+  Later loads can reuse or release memory. A prior lifetime high-water mark
+  can hide a smaller peak during the test, which the runner flags.
+- Rust now stores one previous optional weight per changed destination.
+  The x64 build uses 8 bytes per previous value versus a 24-byte duplicate
+  change. This saves 6.08 MiB of element storage for 398,190 changes in
+  the 200k fixture. Both readers use this representation, and both prepare
+  forward and inverse batches before mutation.
+- The test compares sparse rows against an independent dense reference and
+  fingerprints the UV, attribute and shape key data before and after the edit.
+  For both readers on the 200k keyed mesh, a mask change on the final vertex
+  must stop the write. A subsequent interruption inside a packed column must
+  restore all weights and leave the fingerprints unchanged. The direct path
+  fails the test if it requests a BMesh during those operations.
+- These are synthetic single-target measurements. A host holding a source,
+  projection index, preview history or undo stack needs its own measurements.

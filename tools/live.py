@@ -1,0 +1,394 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Background integration test. Everything comes from the installed extension."""
+import os
+from array import array
+from pathlib import Path
+import statistics
+import sys
+import time
+import tracemalloc
+from unittest.mock import patch
+
+import bpy
+import numpy as np
+from bl_ext.user_default import baton_probe as probe
+from bl_ext.user_default.baton_probe import baton, native
+
+home = Path(os.environ["BLENDER_USER_RESOURCES"]).resolve()
+if not __debug__ or not bpy.app.background or bpy.app.online_access or home != Path.cwd():
+    raise RuntimeError("expected isolated offline background Blender with assertions")
+for module in (probe, baton, native):
+    assert Path(module.__file__).resolve().is_relative_to(home), module.__file__
+for kind in ("CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
+    assert Path(bpy.utils.user_resource(kind)).resolve().is_relative_to(home)
+print("Probe", bpy.app.version_string, sys.version.split()[0], np.__version__)
+probe.register()
+
+
+def refused(code, fn, *args):
+    try:
+        fn(*args)
+    except ValueError as exc:
+        assert len(exc.args) == 2 and exc.args[0] == code and exc.args[1], exc
+    else:
+        raise AssertionError(f"expected {code}")
+
+
+def linked(data):
+    ob = bpy.data.objects.new(data.name, data)
+    bpy.context.collection.objects.link(ob)
+    return ob
+
+
+def armature():
+    rig = linked(bpy.data.armatures.new("TestRig"))
+    bpy.context.view_layer.objects.active = rig
+    bpy.ops.object.mode_set(mode="EDIT")
+    parent = None
+    for i, name in enumerate(("root", "helper", "tip")):
+        bone = rig.data.edit_bones.new(name)
+        bone.head, bone.tail = (0, 0, i), (0, 0, i+1)
+        bone.parent = parent
+        bone.use_deform = i != 1
+        parent = bone
+    bpy.ops.object.mode_set(mode="OBJECT")
+    return rig
+
+
+def fixture(rig, count=1):
+    mesh = bpy.data.meshes.new("Quads")
+    points = [(x+2*i, y, 0) for i in range(count) for x, y in ((1, 0), (1, 1), (0, 1), (0, 0))]
+    mesh.from_pydata(points, [], [(i+3, i, i+1, i+2) for i in range(0, len(points), 4)])
+    mesh.update()
+    ob = linked(mesh)
+    ob.location = (2, 4, 6)
+    ob.scale = (2, 1, 1)
+    ob.modifiers.new("Skin", "ARMATURE").object = rig
+    tip, mask, root, helper = [ob.vertex_groups.new(name=n) for n in ("tip", "mask", "root", "helper")]
+    mask.add(list(range(len(points))), 0.125, "REPLACE")
+    helper.add([1], 0.25, "REPLACE")
+    root.add(list(range(0, len(points), 4)), 1.0, "REPLACE")
+    tip.add(list(range(1, len(points), 4)), 1.0, "REPLACE")
+    root.add(list(range(2, len(points), 4)), 0.75, "REPLACE")
+    tip.add(list(range(2, len(points), 4)), 0.25, "REPLACE")
+    tip.add([3], 0., "REPLACE")
+    return ob
+
+
+def weights(ob):
+    return [{ob.vertex_groups[g.group].name: g.weight for g in v.groups} for v in ob.data.vertices]
+
+
+scene = bpy.context.scene
+scene.unit_settings.system = "METRIC"
+scene.unit_settings.scale_length = 0.5
+rig = armature()
+ob = fixture(rig)
+data = baton.capture(ob)
+point, triangles = native.inspect(data)
+assert tuple(point) == (2., 2., 3.), point
+assert [tuple(t) for t in triangles] == [tuple(t.vertices) for t in ob.data.loop_triangles]
+assert [b[1] for b in data["bones"]] == [None, 0, 1]
+assert [g[1] for g in data["groups"]] == [2, None, 0, 1]
+assert list(data["corners"]) == [3, 0, 1, 2]
+before = weights(ob)
+edit, _, _ = native.prepare(data)
+data["positions"].fill(99)
+data["weights"][0] = 0.
+data["groups"].clear()
+probe.adapter.apply(ob, edit)
+expected = [{**{n: v for n, v in row.items() if n not in ("root", "tip")},
+             **{a: row[b] for a, b in (("root", "tip"), ("tip", "root")) if b in row}}
+            for row in before]
+assert weights(ob) == expected, weights(ob)
+refused("stale", probe.adapter.apply, ob, edit)
+probe.swap(ob)
+assert weights(ob) == before
+
+
+def malformed():
+    with patch.object(baton.threading, "current_thread", return_value=object()):
+        refused("thread", baton.capture, ob)
+        refused("thread", probe.adapter.apply, ob, edit)
+    refused("edit_type", probe.adapter.apply, ob, object())
+    refused("version", baton.Adapter, object())
+    good = baton.capture(ob)
+    pos = good["positions"]
+    for code, key, wrong in (
+        ("contract", "contract", 99),
+        ("field", "ids", [1]),
+        ("dtype", "positions", pos.astype(np.float64)),
+        ("dtype", "positions", pos.astype(">f4")),
+        ("layout", "positions", pos[::-1]),
+        ("shape", "positions", pos.ravel()),
+        ("shape", "positions", pos.reshape(2, 6)),
+        ("position", "positions", np.full_like(pos, np.nan)),
+        ("weight", "weights", np.full(len(good["weights"]), np.inf, np.float32)),
+        ("corner", "corners", np.full(4, -1, np.intc)),
+        ("triangle", "triangles", np.full((2, 3), 9, np.intc)),
+        ("shape", "offsets", good["offsets"][:-1]),
+        ("ambiguous", "bones", good["bones"] * 2),
+        ("mapping", "groups", [("mask", 0, False)]),
+    ):
+        refused(code, native.prepare, dict(good, **{key: wrong}))
+    assert weights(ob) == before
+
+
+def prepare(mesh):
+    return native.prepare(baton.capture(mesh))[0]
+
+
+def packed_parity():
+    def expand(runs):
+        changes = {}
+        for group, value, raw in runs:
+            ids = memoryview(raw).cast("i")
+            values = memoryview(value).cast("f") if isinstance(value, bytes) else [value] * len(ids)
+            for vertex, weight in zip(ids, values, strict=True):
+                assert (group, vertex) not in changes
+                changes[group, vertex] = weight
+        return changes
+
+    mesh = fixture(rig, 4)
+    root = mesh.vertex_groups["root"]
+    # Distinct weights on both sides of repeated values, including adjacent f32s.
+    for v, w in enumerate([0.125, 0.125 + 2**-26, 0.5, 0.5, 0.875]):
+        root.add((v,), w, "REPLACE")
+    plan = prepare(mesh)
+    for undo in (False, True):
+        packed = plan.packed(undo)
+        assert expand(packed) == expand(plan.batches(undo))
+        assert any(isinstance(w, bytes) and len(w) > 4 for _, w, _ in packed)
+        assert any(isinstance(w, float) for _, w, _ in packed)
+        assert any(w is None for _, w, _ in packed)
+    probe.adapter.apply(mesh, plan)
+
+
+def stale():
+    mesh = fixture(rig)
+    plan = prepare(mesh)
+
+    def rejected(target=mesh, code="stale"):
+        old = weights(target)
+        with patch.object(baton, "_write") as writer:
+            refused(code, probe.adapter.apply, target, plan)
+            writer.assert_not_called()
+        assert old == weights(target)
+
+    rejected(fixture(rig))
+    mesh.data = mesh.data.copy()
+    rejected()
+    plan = prepare(mesh)
+    mesh.data.flip_normals()
+    rejected()  # same counts, different loop order
+    plan = prepare(mesh)
+    mesh.data.vertices[0].co.x += 1
+    rejected()
+    plan = prepare(mesh)
+    mesh.location.z += 1
+    rejected()
+    plan = prepare(mesh)
+    scene.unit_settings.scale_length = 1.
+    rejected()
+    scene.unit_settings.scale_length = 0.5
+    mesh.vertex_groups["mask"].add([1], 0.75, "REPLACE")
+    rejected()
+    plan = prepare(mesh)
+    mesh.vertex_groups["root"].lock_weight = True
+    rejected()
+    refused("protected", prepare, mesh)
+    mesh.vertex_groups["root"].lock_weight = False
+    bpy.context.view_layer.objects.active = mesh
+    mesh.vertex_groups.active_index = 0
+    assert bpy.ops.object.vertex_group_move(direction="DOWN") == {"FINISHED"}
+    assert mesh.vertex_groups["tip"].index == 1
+    rejected()
+    plan = prepare(mesh)
+    rig.data.bones["root"].use_deform = False
+    rejected()
+    rig.data.bones["root"].use_deform = True
+    rig.location.x += 1
+    rejected()
+    rig.location.x -= 1
+    mesh.modifiers[0].object = armature()
+    rejected()
+    mesh.modifiers[0].object = rig
+    plan = prepare(mesh)
+    mesh.modifiers[0].use_deform_preserve_volume = True
+    rejected()
+    mesh.modifiers[0].use_deform_preserve_volume = False
+    mod = mesh.modifiers.new("Extra", "ARMATURE")
+    rejected(code="armature")
+    mesh.modifiers.remove(mod)
+    mesh.modifiers[0].object = None
+    rejected(code="identity")
+    mesh.modifiers[0].object = rig
+    duplicate = linked(mesh.data)
+    rejected(code="readonly")
+    bpy.data.objects.remove(duplicate, do_unlink=True)
+    bpy.context.view_layer.objects.active = mesh
+    bpy.ops.object.mode_set(mode="EDIT")
+    refused("mode", probe.adapter.apply, mesh, plan)
+    bpy.ops.object.mode_set(mode="OBJECT")
+    mesh.vertex_groups["root"].name = "renamed"
+    rejected()
+    refused("missing_group", prepare, mesh)
+    bpy.data.objects.remove(mesh, do_unlink=True)
+    refused("capture", probe.adapter.apply, mesh, plan)
+
+
+def rest_edit():
+    other = armature()
+    mesh = fixture(other)
+    plan = prepare(mesh)
+    bpy.ops.object.mode_set(mode="EDIT")
+    refused("mode", probe.adapter.apply, mesh, plan)
+    other.data.edit_bones["root"].tail.x += 0.25
+    bpy.ops.object.mode_set(mode="OBJECT")
+    refused("stale", probe.adapter.apply, mesh, plan)
+    assert weights(mesh) == before
+
+
+def empty_columns():
+    mesh = linked(bpy.data.meshes.new("Loose vertex"))
+    mesh.data.from_pydata([(0, 0, 0)], [], [])
+    mesh.modifiers.new("Skin", "ARMATURE").object = rig
+    for name in ("tip", "root"):
+        mesh.vertex_groups.new(name=name)
+    for adapter in (probe.adapter, baton.Adapter(native, low_memory=True)):
+        data = adapter.capture(mesh)
+        assert not len(data["weights"]) and not len(data["triangles"])
+        adapter.apply(mesh, native.prepare(data)[0])
+    assert weights(mesh) == [{}]
+
+
+def capture_parity():
+    # Mixed face sizes, a loose edge, an isolated vertex and noncanonical group order.
+    data = bpy.data.meshes.new("Domains")
+    data.from_pydata([(0, 0, 0), (1, 0, 0), (2, 1, 0), (1, 2, 0), (0, 1, 0),
+                      (3, 0, 0), (4, 0, 0), (5, 0, 0), (6, 0, 0)],
+                     [(7, 6)], [(1, 2, 3, 4, 0), (2, 1, 5)])
+    data.update()
+    mesh = linked(data)
+    mesh.modifiers.new("Skin", "ARMATURE").object = rig
+    tip, mask, root = [mesh.vertex_groups.new(name=n) for n in ("tip", "mask", "root")]
+    root.add([2, 3, 6, 8], 0.123456, "REPLACE")
+    mask.add([3, 4, 8], 0., "REPLACE")
+    tip.add([1, 2, 7, 8], 0.789, "REPLACE")
+    mesh.shape_key_add(name="Basis")
+    key = mesh.shape_key_add(name="Move")
+    key.data[2].co.z = 3
+    uv = data.uv_layers.new(name="Keep")
+    uv.uv[0].vector = (0.25, 0.75)
+    direct = baton.Adapter(native, low_memory=True)
+    original = weights(mesh)
+    for adapter in (probe.adapter, direct):
+        snapshot = baton.capture(mesh)
+        plan = native.prepare(snapshot)[0]
+        plan.check(direct.capture(mesh), False)
+        assert snapshot["edges"].tolist() == [list(e.vertices) for e in data.edges]
+        assert snapshot["corners"].tolist() == [c.vertex_index for c in data.loops]
+        assert snapshot["triangles"].tolist() == [list(t.loops) for t in data.loop_triangles]
+        for i, v in enumerate(data.vertices):
+            start, end = snapshot["offsets"][i:i+2]
+            row = list(zip(snapshot["members"][start:end], snapshot["weights"][start:end]))
+            assert row == sorted((g.group, g.weight) for g in v.groups)
+        adapter.apply(mesh, plan)
+    assert weights(mesh) == original
+    assert key.data[2].co.z == 3 and tuple(uv.uv[0].vector) == (0.25, 0.75)
+
+
+def evaluated():
+    mesh = fixture(rig)
+    same_size = baton.capture(mesh, evaluated=True)
+    assert len(same_size["positions"]) == 4
+    refused("evaluated", native.prepare, same_size)
+    mesh.modifiers.new("More faces", "SUBSURF")
+    evaluated = baton.capture(mesh, evaluated=True)
+    assert len(evaluated["positions"]) > 4
+    native.inspect(evaluated)
+    refused("evaluated", native.prepare, evaluated)
+    refused("evaluated", native.prepare, baton.Adapter(native, low_memory=True).capture(mesh, evaluated=True))
+    live = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    refused("evaluated", baton.capture, live)
+    assert weights(mesh) == before
+    probe.swap(mesh)
+    assert weights(mesh) == expected
+    assert len(baton.capture(mesh)["positions"]) == 4
+
+
+def recovery(adapter):
+    write = baton._write
+    for kind in ("exception", "silent", "lost_target"):
+        mesh = fixture(rig)
+        plan = prepare(mesh)
+        calls = []
+
+        def partial(target, runs):
+            calls.append(1)
+            if len(calls) > 1:
+                return write(target, runs)
+            write(target, runs[:3])
+            assert weights(target) not in (before, expected)
+            if kind == "lost_target":
+                target.data = target.data.copy()
+            if kind != "silent":
+                raise RuntimeError("injected partial write")
+
+        with patch.object(baton, "_write", partial):
+            refused("rollback_failed" if kind == "lost_target" else "rolled_back",
+                    adapter.apply, mesh, plan)
+        if kind == "lost_target":
+            assert len(calls) == 1 and weights(mesh) != before
+        else:
+            assert len(calls) == 2 and weights(mesh) == before
+
+
+def measure():
+    mesh = fixture(rig, 2500)
+    samples = []
+    for i in range(6):
+        start = time.perf_counter()
+        data = baton.capture(mesh)
+        captured = time.perf_counter()
+        plan, conversion, transfer = native.prepare(data)
+        ready = time.perf_counter()
+        probe.adapter.apply(mesh, plan)
+        done = time.perf_counter()
+        if i:
+            samples.append((captured - start, conversion, transfer, done - ready))
+    payload = sum(memoryview(v).nbytes for v in data.values() if isinstance(v, (np.ndarray, array)))
+    tracemalloc.start()
+    try:
+        captured = baton.capture(mesh)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(captured["positions"]) == 10000
+    assert weights(mesh)[:4] == before
+    print("10k vertices, numeric bytes per capture", payload, "traced peak", peak,
+          "median ms (capture, conversion, transfer, checked apply)",
+          [round(statistics.median(col)*1000, 3) for col in zip(*samples)])
+
+
+malformed()
+packed_parity()
+stale()
+rest_edit()
+empty_columns()
+capture_parity()
+evaluated()
+recovery(probe.adapter)
+recovery(baton.Adapter(native, low_memory=True))
+if "--memory" in sys.argv:
+    import runpy
+    scripts = Path(__file__).parent
+    large = runpy.run_path(str(scripts / "large.py"))
+    runpy.run_path(str(scripts / "memory.py"))["measure"](rig, large, sys.argv[-1])
+else:
+    measure()
+if "--profile" in sys.argv:
+    import runpy
+    runpy.run_path(str(Path(__file__).with_name("large.py")))["profile"](rig)
+print("Baton live checks passed")
+(home / "passed").touch()

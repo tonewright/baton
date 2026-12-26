@@ -1,0 +1,22 @@
+[workspace]
+members = ["example"]
+default-members = ["."]
+resolver = "3"
+
+[package]
+name = "baton"
+description = "Owned Blender mesh and armature snapshots with checked vertex weight edits"
+repository = "https://github.com/tonewright/baton"
+readme = "README.md"
+keywords = ["blender", "skinning", "mesh", "pyo3"]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+publish = false
+
+[features]
+python = ["dep:pyo3"]
+
+[dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py311"], optional = true }
