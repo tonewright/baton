@@ -10,6 +10,7 @@ import bpy
 import numpy as np
 
 CONTRACT = 1
+CHECKED_INVERSE = 1
 
 
 def _main():
@@ -182,30 +183,44 @@ class Adapter:
         """Use the same membership reader as preflight, readback and rollback."""
         return capture(ob, evaluated=evaluated, low_memory=self._low_memory)
 
-    def apply(self, ob, edit):
-        """Synchronous main-thread transaction. Raise ValueError(code, detail) on refusal."""
+    def _plan(self, edit, direction):
         _main()
         if type(edit) is not self._edit_type:
             raise ValueError("edit_type", "prepare the edit with this extension's native module")
-        _apply(ob, edit, self._low_memory)
+        if direction not in ("apply", "revert"):
+            raise ValueError("direction", "choose apply or revert")
+        return direction == "revert"
+
+    def preflight(self, ob, edit, direction="apply"):
+        """Check the exact write precondition without changing memberships."""
+        undo = self._plan(edit, direction)
+        edit.check(capture(ob, _writing=True, low_memory=self._low_memory), undo)
+
+    def apply(self, ob, edit):
+        """Check, apply and verify a single plan on the main thread."""
+        _apply(ob, edit, self._low_memory, self._plan(edit, "apply"))
+
+    def revert(self, ob, edit):
+        """Require the full expected result before restoring the original."""
+        _apply(ob, edit, self._low_memory, self._plan(edit, "revert"))
 
 
-def _apply(ob, edit, low_memory):
+def _apply(ob, edit, low_memory, undo):
     def current():
         return capture(ob, _writing=True, low_memory=low_memory)
 
     batches = getattr(edit, "packed", edit.batches)
-    forward = batches(False)
-    inverse = batches(True)
-    edit.check(current(), False)
+    forward = batches(undo)
+    inverse = batches(not undo)
+    edit.check(current(), undo)
     try:
         _write(ob, forward)
-        edit.check(current(), True)
+        edit.check(current(), not undo)
     except BaseException as exc:
         try:
             edit.check_target(current())
             _write(ob, inverse)
-            edit.check(current(), False)
+            edit.check(current(), undo)
         except BaseException as recovery:
             raise ValueError("rollback_failed", f"inspect weights before continuing ({exc}, {recovery})") from recovery
         raise ValueError("rolled_back", f"original weights restored after {exc}") from exc

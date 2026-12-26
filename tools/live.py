@@ -317,7 +317,27 @@ def evaluated():
     assert len(baton.capture(mesh)["positions"]) == 4
 
 
+def inverse(adapter):
+    mesh = fixture(rig)
+    plan = prepare(mesh)
+    with patch.object(baton, "_write") as writer:
+        adapter.preflight(mesh, plan)
+        refused("stale", adapter.revert, mesh, plan)
+        refused("edit_type", adapter.preflight, mesh, object())
+        refused("direction", adapter.preflight, mesh, plan, "undo")
+        writer.assert_not_called()
+    adapter.apply(mesh, plan)
+    adapter.preflight(mesh, plan, "revert")
+    mesh.vertex_groups["mask"].add([0], 0.5, "REPLACE")
+    refused("stale", adapter.revert, mesh, plan)
+    assert weights(mesh)[0]["mask"] == 0.5
+    mesh.vertex_groups["mask"].add([0], 0.125, "REPLACE")
+    adapter.revert(mesh, plan)
+    assert weights(mesh) == before
+
+
 def recovery(adapter):
+    inverse(adapter)
     write = baton._write
     for kind in ("exception", "silent", "lost_target"):
         mesh = fixture(rig)
