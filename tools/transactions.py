@@ -249,3 +249,39 @@ def grouped_batch(adapter, fixture, rig, weights):
         assert changed and "external" in meshes[1].vertex_groups
     finally:
         handlers.remove(rename)
+
+def selection(adapter, fixture, rig, weights, refused):
+    mesh, source = fixture(rig), fixture(rig)
+    for vertex in mesh.data.vertices:
+        vertex.select = vertex.index in (0, 3)
+    data = adapter.capture(mesh, selection=True)
+    evidence = data["selection"]
+    assert evidence.vertices.tolist() == [0,3]
+    assert evidence.vertices.dtype.kind == "i" and evidence.vertices.itemsize == 4
+    assert not evidence.vertices.flags.writeable
+    evidence.check(mesh)
+    refused("stale", evidence.check, source)
+    edit = native.prepare(data)[0]
+    adapter.preflight(mesh, edit, selection=evidence)
+    plans = [(mesh, edit, evidence)]
+    mesh.data.vertices[2].select = True
+    failure("stale", adapter.apply_many, plans)
+    mesh.data.vertices[2].select = False
+    data = adapter.capture(source, selection=True)
+    guards = [(source, adapter.guard(data), data["selection"])]
+    source.data.vertices[0].select = not source.data.vertices[0].select
+    r = failure("stale", adapter.apply_many, plans, guards=guards)
+    assert r.guard_index == 0
+    source.data.vertices[0].select = not source.data.vertices[0].select
+    initial = weights(mesh)
+    write = baton._write
+    def changed(ob, runs):
+        write(ob, runs)
+        mesh.data.vertices[1].select = True
+    with patch.object(baton, "_write", changed):
+        failure("rolled_back", adapter.apply_many, plans, guards=guards)
+    assert weights(mesh) == initial and mesh.data.vertices[1].select
+    mesh.data.vertices[1].select = False
+    adapter.apply_many(plans, guards=guards)
+    adapter.revert_many(plans, guards=guards)
+    assert weights(mesh) == initial

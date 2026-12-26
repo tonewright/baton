@@ -15,6 +15,7 @@ CONTRACT = 1
 CHECKED_INVERSE = 1
 GROUP_PLANS = 1
 COORDINATED_EDITS = 1
+VERTEX_SELECTION = 1
 
 
 def _main():
@@ -190,6 +191,39 @@ def _write(ob, runs):
             _journal.append((index, raw))
 
 
+class Selection(NamedTuple):
+    """Original mesh selection bound to scene, object, mesh and vertex count."""
+    ids: tuple
+    count: int
+    packed: bytes
+
+    @property
+    def vertices(self):
+        """A read-only sorted native i32 column of selected vertex indices."""
+        return np.frombuffer(self.packed, dtype=np.intc)
+
+    def check(self, ob):
+        """Reject a changed selection on the original mesh."""
+        if self != _selection(ob):
+            raise ValueError("stale", "vertex selection changed, repeat review")
+
+
+def _selection(ob):
+    _main()
+    _original(ob, "MESH")
+    vertices = ob.data.vertices
+    ids = bpy.context.scene.session_uid, ob.session_uid, ob.data.session_uid
+    selected = _read(vertices, "select", dtype=np.bool_)
+    return Selection(ids, len(vertices), np.flatnonzero(selected).astype(np.intc).tobytes())
+
+
+def _check_selection(ob, evidence):
+    if evidence is not None:
+        if type(evidence) is not Selection:
+            raise ValueError("selection", "pass the original selection evidence")
+        evidence.check(ob)
+
+
 class Adapter:
     """Bind the vendored script to one consumer's extension module."""
 
@@ -200,9 +234,14 @@ class Adapter:
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
 
-    def capture(self, ob, *, evaluated=False):
+    def capture(self, ob, *, evaluated=False, selection=False):
         """Use the same membership reader as preflight, readback and rollback."""
-        return capture(ob, evaluated=evaluated, low_memory=self._low_memory)
+        if selection and evaluated:
+            raise ValueError("evaluated", "capture selection on the original mesh")
+        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory)
+        if selection:
+            data["selection"] = _selection(ob)
+        return data
 
     def _plan(self, edit, direction):
         _main()
@@ -212,9 +251,9 @@ class Adapter:
             raise ValueError("direction", "choose apply or revert")
         return direction == "revert"
 
-    def preflight(self, ob, edit, direction="apply"):
+    def preflight(self, ob, edit, direction="apply", *, selection=None):
         """Check the exact write precondition without changing memberships."""
-        _run(self, [(ob, edit)], (), direction, dry=True)
+        _run(self, [(ob, edit, selection)], (), direction, dry=True)
 
     def guard(self, data):
         """Freeze the exchange data used for review, before releasing the input."""
@@ -295,7 +334,8 @@ def _append(groups, name):
 
 
 class _Step:
-    def __init__(self, adapter, ob, edit, undo):
+    def __init__(self, adapter, ob, edit, undo, selection):
+        self.selection = selection
         self.ob, self.edit, self.undo = ob, edit, undo
         self.low = adapter._low_memory
         self.names = edit.additions()
@@ -310,6 +350,7 @@ class _Step:
     def begin(self):
         state = self.read()
         self.edit.check(state, self.undo)
+        _check_selection(self.ob, self.selection)
         self.ids = state["ids"][1:3]
         if self.names:
             self.count = len(self.names) if self.undo else 0
@@ -382,9 +423,11 @@ class _Step:
             self.resize(False)
         self.phase = "done"
 
-    def verify(self, after, *, initial=False):
+    def verify(self, after, *, initial=False, reviewed=False):
         self.edit.check(self.read(), after)
         self.ownership(after and not initial)
+        if reviewed:
+            _check_selection(self.ob, self.selection)
         if initial:
             self.remember(after)
 
@@ -467,6 +510,10 @@ def _run(adapter, items, guards, direction, dry=False):
         delattr(thread, _BUSY)
 
 
+def _item(ob, value, selection=None):
+    return ob, value, selection
+
+
 def _transaction(adapter, items, guards, direction, dry):
     statuses = ["untouched"] * len(items)
     steps = []
@@ -475,17 +522,20 @@ def _transaction(adapter, items, guards, direction, dry):
 
     def sources():
         nonlocal guard_index
-        for guard_index, (ob, guard) in enumerate(guards):
+        for guard_index, (ob, guard, selection) in enumerate(guards):
             if type(guard) is not adapter._native.ReadGuard:
                 raise ValueError("guard_type", "use this module's immutable read guard")
             guard.check(capture(ob, low_memory=adapter._low_memory, _refresh=False))
+            _check_selection(ob, selection)
         guard_index = None
 
     try:
         if not items:
             raise ValueError("empty", "choose at least one target")
-        for index, (ob, edit) in enumerate(items):
-            steps.append(_Step(adapter, ob, edit, adapter._plan(edit, direction)))
+        for index, item in enumerate(items):
+            ob, edit, selection = _item(*item)
+            steps.append(_Step(adapter, ob, edit, adapter._plan(edit, direction), selection))
+        guards = tuple(_item(*item) for item in guards)
         # Flush graph callbacks once per boundary. No further graph update
         # between checking dependencies and touching the current target.
         bpy.context.view_layer.update()
@@ -493,7 +543,7 @@ def _transaction(adapter, items, guards, direction, dry):
         for index, step in enumerate(steps):
             _unique(seen, step.ob)
         index = None
-        for guard_index, (ob, _) in enumerate(guards):
+        for guard_index, (ob, _, _) in enumerate(guards):
             _unique(seen, ob)
         sources()
         for index, step in enumerate(steps):
@@ -505,18 +555,18 @@ def _transaction(adapter, items, guards, direction, dry):
             if len(steps) > 1 or guards:
                 bpy.context.view_layer.update()
                 sources()
-                step.verify(step.undo)
+                step.verify(step.undo, reviewed=True)
             started += 1
             step.write()
             bpy.context.view_layer.update()
-            step.verify(not step.undo, initial=True)
+            step.verify(not step.undo, initial=True, reviewed=True)
             completed += 1
             statuses[index] = "restored" if step.undo else "applied"
         if len(steps) > 1 or guards:
             bpy.context.view_layer.update()
             sources()
             for index, step in enumerate(steps):
-                step.verify(not step.undo)
+                step.verify(not step.undo, reviewed=True)
         return BatchResult("ok", tuple(statuses))
     except BaseException as exc:
         cause = _diagnostic(exc)
