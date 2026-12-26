@@ -228,7 +228,10 @@ class Adapter:
     """Bind the vendored script to one consumer's extension module."""
 
     def __init__(self, native, *, low_memory=False):
-        if getattr(native, "EXCHANGE", None) != CONTRACT or not isinstance(getattr(native, "CheckedEdit", None), type):
+        if (getattr(native, "EXCHANGE", None) != CONTRACT
+                or getattr(native, "GROUP_PLANS", None) != GROUP_PLANS
+                or getattr(native, "COORDINATED_EDITS", None) != COORDINATED_EDITS
+                or not isinstance(getattr(native, "CheckedEdit", None), type)):
             raise ValueError("version", "install the matching native wheel and adapter together")
         self._native = native
         self._edit_type = native.CheckedEdit
@@ -305,8 +308,25 @@ _receipts = weakref.WeakKeyDictionary()
 _in_flight = set()
 
 
+def _foreign_handlers():
+    handlers = bpy.app.handlers
+    return bool(handlers.depsgraph_update_pre) or any(
+        not getattr(fn, "_baton_receipt_observer", False)
+        for fn in handlers.depsgraph_update_post)
+
+
+def _require_ownership():
+    # A callback can remove and recreate the identical group at the same
+    # address inside a single update. Blender emits no second notification.
+    if _foreign_handlers():
+        raise ValueError("ownership", "cannot prove group ownership across dependency-graph callbacks")
+
+
 def _invalidate(scene, depsgraph):
     if not _receipts:
+        return
+    if _foreign_handlers():
+        _receipts.clear()
         return
     dirty = {update.id.original.session_uid for update in depsgraph.updates}
     for edit, (ids, _) in list(_receipts.items()):
@@ -314,6 +334,9 @@ def _invalidate(scene, depsgraph):
         # transaction these plans have explicit live checks at every boundary.
         if edit not in _in_flight and dirty.intersection(ids):
             _receipts.pop(edit, None)
+
+
+_invalidate._baton_receipt_observer = True
 
 
 def clear_receipts():
@@ -364,6 +387,7 @@ class _Step:
     def ownership(self, after):
         if not self.names:
             return
+        _require_ownership()
         if _pointers(self.ob) != self.addresses:
             raise ValueError("stale", "group identity changed")
         if after and (_invalidate not in bpy.app.handlers.depsgraph_update_post
@@ -409,6 +433,8 @@ class _Step:
 
     def write(self):
         global _journal
+        if self.names:
+            _require_ownership()
         if self.names and not self.undo:
             self.resize(True)
         self.phase = "weights"

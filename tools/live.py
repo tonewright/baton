@@ -3,6 +3,7 @@
 import os
 from array import array
 from pathlib import Path
+import runpy
 import statistics
 import sys
 import time
@@ -107,6 +108,9 @@ assert weights(ob) == before
 
 
 def malformed():
+    from types import SimpleNamespace
+    legacy = SimpleNamespace(EXCHANGE=1, CheckedEdit=native.CheckedEdit)
+    refused("version", baton.Adapter, legacy)
     with patch.object(baton.threading, "current_thread", return_value=object()):
         refused("thread", baton.capture, ob)
         refused("thread", probe.adapter.apply, ob, edit)
@@ -400,7 +404,6 @@ capture_parity()
 evaluated()
 recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
-import runpy
 transactions = runpy.run_path(str(Path(__file__).with_name("transactions.py")))
 other = transactions["foreign"](home)
 for low in (False, True):
@@ -410,14 +413,16 @@ for low in (False, True):
     transactions["grouped_batch"](adapter, fixture, rig, weights)
     transactions["selection"](adapter, fixture, rig, weights, refused)
 if "--memory" in sys.argv:
-    import runpy
     scripts = Path(__file__).parent
     large = runpy.run_path(str(scripts / "large.py"))
-    runpy.run_path(str(scripts / "memory.py"))["measure"](rig, large, sys.argv[-1])
+    memory = runpy.run_path(str(scripts / "memory.py"))
+    if sys.argv[-1].startswith("batch-"):
+        transactions["profile"](rig, large, memory["counters"], sys.argv[-1])
+    else:
+        memory["measure"](rig, large, sys.argv[-1])
 else:
     measure()
 if "--profile" in sys.argv:
-    import runpy
     runpy.run_path(str(Path(__file__).with_name("large.py")))["profile"](rig)
 print("Baton live checks passed")
 (home / "passed").touch()

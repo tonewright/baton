@@ -52,6 +52,11 @@ def structure(adapter, fixture, rig, weights, refused):
     refused("stale", adapter.revert, mesh, empty)
     assert "root" in groups
 
+    # A rename after successful creation must never authorize removal.
+    groups["tip"].name = "renamed"
+    refused("stale", adapter.revert, mesh, empty)
+    assert "renamed" in groups
+
     mesh = fixture(rig)
     mesh.vertex_groups.clear()
     plan = native.append(adapter.capture(mesh), names, True)
@@ -66,6 +71,7 @@ def structure(adapter, fixture, rig, weights, refused):
     with patch.object(baton, "_append", collide):
         refused("rollback_failed", adapter.apply, mesh, plan)
     assert list(mesh.vertex_groups.keys()) == ["tip", "tip.001"]
+
 
 def foreign(home):
     # A second loaded library has an independent frozen edit type.
@@ -113,6 +119,12 @@ def batch(adapter, fixture, rig, weights, other):
         r = failure("alias", adapter.apply_many, [plans[0], plans[0]])
         assert r.index == 1
         failure("alias", adapter.apply_many, plans, guards=[(meshes[1], guard)])
+        alias = bpy.data.objects.new("Shared", meshes[2].data)
+        bpy.context.collection.objects.link(alias)
+        try:
+            failure("alias", adapter.apply_many, plans, guards=[(alias, guard)])
+        finally:
+            bpy.data.objects.remove(alias, do_unlink=True)
         twin = other.prepare(adapter.capture(meshes[2]))[0]
         failure("edit_type", adapter.apply_many, plans[:2]+[(meshes[2], twin)])
         failure("guard_type", adapter.apply_many, plans, guards=[(source, other.read_guard(adapter.capture(source)))])
@@ -202,6 +214,7 @@ def batch(adapter, fixture, rig, weights, other):
     assert r.statuses == ("restored", "unknown", "untouched"), r
     assert weights(meshes[0]) == original
 
+
 def grouped_batch(adapter, fixture, rig, weights):
     meshes = [fixture(rig) for _ in range(3)]
     plans = []
@@ -233,8 +246,8 @@ def grouped_batch(adapter, fixture, rig, weights):
         method(plans)
     assert state() == original
 
-    # A real depsgraph handler changing the just-created group invalidates
-    # the structural plan. Recovery must leave that group alone.
+    # Structural plans cannot prove ownership across foreign callbacks.
+    # Weight-only transactions still handle reentrant graph changes.
     changed = []
     def rename(scene, dg):
         groups = meshes[1].vertex_groups
@@ -244,11 +257,26 @@ def grouped_batch(adapter, fixture, rig, weights):
     handlers = bpy.app.handlers.depsgraph_update_post
     handlers.append(rename)
     try:
-        r = failure("rollback_failed", adapter.apply_many, plans)
+        r = failure("ownership", adapter.apply_many, plans)
+        assert r.statuses == ("untouched",)*3 and state() == original
+        # Trigger the handler specifically during weight readback.
+        meshes[:] = [fixture(rig) for _ in range(3)]
+        handlers.remove(rename)
+        simple = [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
+        calls = []
+        def trigger(ob, runs):
+            calls.append(ob)
+            write(ob, runs)
+            if len(calls) == 2:
+                handlers.append(rename)
+        with patch.object(baton, "_write", trigger):
+            r = failure("rollback_failed", adapter.apply_many, simple)
         assert r.statuses == ("restored","unknown","untouched"), r
         assert changed and "external" in meshes[1].vertex_groups
     finally:
-        handlers.remove(rename)
+        if rename in handlers:
+            handlers.remove(rename)
+
 
 def selection(adapter, fixture, rig, weights, refused):
     mesh, source = fixture(rig), fixture(rig)
@@ -285,3 +313,67 @@ def selection(adapter, fixture, rig, weights, refused):
     adapter.apply_many(plans, guards=guards)
     adapter.revert_many(plans, guards=guards)
     assert weights(mesh) == initial
+
+
+def profile(rig, large, counters, case):
+    import gc
+    from time import perf_counter
+    adapter = baton.Adapter(native, low_memory=case.endswith("-direct"))
+    inputs = [large["grid"](rig, 250, 200, 131072) for _ in range(4)]
+    bpy.context.view_layer.update()
+    for mesh, _ in inputs:
+        mesh.data.calc_loop_triangles()
+    gc.collect()
+    ready = counters()
+    times = {}
+
+    def timed(key, method):
+        def run(*args, **kwargs):
+            start = perf_counter()
+            try:
+                return method(*args, **kwargs)
+            finally:
+                times[key] = times.get(key, 0.) + (perf_counter()-start)*1000
+        return run
+
+    def prepare(mesh, source):
+        data = timed("capture", adapter.capture)(mesh, selection=True)
+        if source:
+            plan = timed("guard", adapter.guard)(data)
+        else:
+            plan = timed("prepare", native.prepare)(data)[0]
+        return mesh, plan, data["selection"]
+
+    guards = [prepare(inputs[0][0], True)]
+    targets = [prepare(m, False) for m, _ in inputs[1:]]
+    verify = baton._Step.verify
+
+    def checked(step, after, **kwargs):
+        key = "readback" if kwargs.get("initial") else "final" if after else "prewrite"
+        return timed(key, verify)(step, after, **kwargs)
+
+    write = baton._write
+    with patch.object(baton._Step, "verify", checked), patch.object(baton, "_write", timed("write", write)):
+        timed("apply", adapter.apply_many)(targets, guards=guards)
+    success = counters()
+    timed("revert", adapter.revert_many)(targets, guards=guards)
+
+    calls = []
+    def interrupt(ob, runs):
+        calls.append(ob)
+        if len(calls) == 3:
+            write(ob, runs[:2])
+            raise RuntimeError("third target")
+        write(ob, runs)
+
+    with (patch.object(baton, "_write", interrupt),
+          patch.object(baton, "_recover", timed("recovery", baton._recover))):
+        r = failure("rolled_back", adapter.apply_many, targets, guards=guards)
+    end = counters()
+    assert r.statuses == ("restored",)*3 and len(calls) == 6
+    for m, original in inputs:
+        large["verify"](adapter.capture(m), original)
+    mib = [ready.private, ready.peak_pagefile, success.peak_pagefile, end.peak_pagefile, end.peak_ws]
+    print("Batch", case, "ms", {k:round(v,1) for k,v in times.items()},
+          "MiB ready/previous peak/apply peak/end peak/peak WS",
+          [round(v/2**20,1) for v in mib], flush=True)
