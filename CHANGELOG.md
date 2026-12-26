@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.1.0 — 2026-12-26
+
+First source release for Blender extension authors.
 
 - Added exchange version 1 for owned mesh and rest-armature snapshots,
   world coordinates, corner topology and sparse memberships.
