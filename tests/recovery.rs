@@ -87,10 +87,14 @@ fn any_interrupted_batch_prefix_can_be_reversed() {
     let edit = Edit::new(snapshot(&before), changes).unwrap();
     edit.check(&snapshot(&after), true).unwrap();
     let mut current = before.clone();
+    let mut written = vec![];
     for (group, value, vertices) in edit.batches(false) {
         for vertex in vertices {
             current[vertex as usize][group] = value;
+            written.push((group, vertex));
         }
+        edit.check_progress(&snapshot(&current), false, &written)
+            .unwrap();
         let mut recovered = current.clone();
         for (g, previous, vertices) in edit.batches(true) {
             for vertex in vertices {
@@ -100,4 +104,62 @@ fn any_interrupted_batch_prefix_can_be_reversed() {
         assert_eq!(recovered, before);
     }
     assert_eq!(current, after);
+
+    written.clear();
+    for (group, value, vertices) in edit.batches(true) {
+        for vertex in vertices {
+            current[vertex as usize][group] = value;
+            written.push((group, vertex));
+        }
+        edit.check_progress(&snapshot(&current), true, &written)
+            .unwrap();
+        let mut tampered = current.clone();
+        tampered[0][1] = None;
+        assert!(
+            edit.check_progress(&snapshot(&tampered), true, &written)
+                .is_err()
+        );
+    }
+    assert_eq!(current, before);
+}
+
+#[test]
+fn append_only_plans_check_both_palettes_and_preserve_zero() {
+    let mut before = snapshot(&[row(0)]);
+    before.groups.pop();
+    let add = (1, String::from("b"));
+    let zero = Change {
+        vertex: 0,
+        group: 3,
+        value: Some(0.),
+    };
+    assert_eq!(
+        Edit::new(before.clone(), vec![zero]).unwrap_err().0,
+        "edit_index"
+    );
+    for bad in [
+        vec![add.clone(), add.clone()],
+        vec![(1, "B".into())],
+        vec![(0, "b".into())],
+    ] {
+        assert!(Edit::with_groups(before.clone(), bad, vec![]).is_err());
+    }
+    let mut long = before.clone();
+    long.bones[1].name = "é".repeat(32);
+    assert!(Edit::with_groups(long, vec![(1, "é".repeat(32))], vec![]).is_err());
+    let edit = Edit::with_groups(before.clone(), vec![add], vec![zero]).unwrap();
+    edit.check(&before, false).unwrap();
+    let mut current = before.clone();
+    current.groups.extend_from_slice(edit.additions());
+    edit.check_prefix(&current, 1).unwrap();
+    assert!(edit.check(&current, false).is_err());
+    assert!(edit.check(&current, true).is_err());
+    current.weights = Weights {
+        offsets: vec![0, 2],
+        groups: vec![1, 3],
+        values: vec![0.125, 0.],
+    };
+    edit.check(&current, true).unwrap();
+    assert!(edit.check_prefix(&current, 1).is_err());
+    assert_eq!(edit.batches(true).next(), Some((3, None, vec![0])));
 }

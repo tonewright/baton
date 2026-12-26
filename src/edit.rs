@@ -1,4 +1,4 @@
-use crate::{Error, Result, Snapshot, Weights, check_weight};
+use crate::{Error, Group, Result, Snapshot, Weights, check_weight};
 
 /// A replacement or removal for a single membership.
 #[derive(Clone, Copy, Debug)]
@@ -14,6 +14,8 @@ pub struct Change {
 /// A checked plan retaining the original state, expected weights and inverse.
 #[derive(Debug)]
 pub struct Edit {
+    // Store one palette. Only its prefix existed before the edit.
+    original_groups: usize,
     before: Snapshot,
     after: Weights,
     changes: Vec<Change>,
@@ -25,13 +27,44 @@ impl Edit {
     /// Validate the original and bind changes to its exact state.
     /// Rejects evaluated data, duplicate destinations, invalid indices or weights,
     /// and changes to locked or unmapped groups.
-    pub fn new(before: Snapshot, mut changes: Vec<Change>) -> Result<Self> {
+    pub fn new(before: Snapshot, changes: Vec<Change>) -> Result<Self> {
+        Self::with_groups(before, vec![], changes)
+    }
+
+    /// Append approved (bone row, exact name) pairs in order before applying changes.
+    /// The first new group index equals the original group count. Empty changes
+    /// create a structural plan only. The caller chooses eligible bones.
+    pub fn with_groups(
+        mut before: Snapshot,
+        additions: Vec<(usize, String)>,
+        mut changes: Vec<Change>,
+    ) -> Result<Self> {
         before.validate()?;
         if before.evaluated {
             return Err(Error(
                 "evaluated",
                 "recapture original data before editing".into(),
             ));
+        }
+        let original_groups = before.groups.len();
+        for (bone, name) in additions {
+            if name.len() > 63 || before.bones.get(bone).map(|b| &b.name) != Some(&name) {
+                return Err(Error(
+                    "mapping",
+                    format!("expected exact bone name within 63 UTF-8 bytes at row {bone}"),
+                ));
+            }
+            if before.groups.iter().any(|g| g.name == name) {
+                return Err(Error(
+                    "ambiguous",
+                    format!("group {name:?} already exists or repeats"),
+                ));
+            }
+            before.groups.push(Group {
+                name,
+                bone: Some(bone),
+                locked: false,
+            });
         }
         changes.sort_unstable_by_key(|c| (c.vertex, c.group));
         let mut last = None;
@@ -101,6 +134,7 @@ impl Edit {
             );
         }
         Ok(Self {
+            original_groups,
             before,
             after,
             changes,
@@ -111,7 +145,7 @@ impl Edit {
     /// Compare a fresh snapshot with the expected result (`after = true`)
     /// or the original state (before writing and after recovery).
     pub fn check(&self, current: &Snapshot, after: bool) -> Result<()> {
-        self.check_target(current)?;
+        self.check_structure(current, if after { self.additions().len() } else { 0 })?;
         let w = if after {
             &self.after
         } else {
@@ -126,9 +160,60 @@ impl Edit {
         Ok(())
     }
 
-    /// Compare everything except memberships and weights during recovery.
+    /// Planned groups in append order.
+    pub fn additions(&self) -> &[Group] {
+        &self.before.groups[self.original_groups..]
+    }
+
+    /// Compare the original structure except memberships and weights during recovery.
     /// Always use [`Self::check`] for the preflight and final verification.
     pub fn check_target(&self, current: &Snapshot) -> Result<()> {
+        self.check_structure(current, 0)
+    }
+
+    /// Check an intermediate append or removal with original weights.
+    pub fn check_prefix(&self, current: &Snapshot, appended: usize) -> Result<()> {
+        self.check_structure(current, appended)?;
+        if current.weights != self.before.weights {
+            return Err(Error(
+                "stale",
+                "weights changed during group mutation".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Validate the exact intermediate state after the listed weight writes
+    /// completed, with the entire planned palette present. Only for recovery.
+    pub fn check_progress(
+        &self,
+        current: &Snapshot,
+        undo: bool,
+        written: &[(usize, i32)],
+    ) -> Result<()> {
+        self.check_structure(current, self.additions().len())?;
+        let mut done = vec![false; self.changes.len()];
+        for &(group, vertex) in written {
+            let i = self
+                .changes
+                .binary_search_by_key(&(vertex as usize, group), |c| (c.vertex, c.group))
+                .map_err(|_| Error("progress", "unplanned destination".into()))?;
+            if std::mem::replace(&mut done[i], true) {
+                return Err(Error("progress", "repeated destination".into()));
+            }
+        }
+        // Reconstruct only on failure. An inverse starts at the after state.
+        let changes = self
+            .changes
+            .iter()
+            .copied()
+            .zip(done)
+            .filter_map(|(c, applied)| (applied != undo).then_some(c))
+            .collect();
+        Self::new(self.before.clone(), changes)?.check(current, true)
+    }
+
+    fn check_structure(&self, current: &Snapshot, appended: usize) -> Result<()> {
         let s = &self.before;
         let field = if current.evaluated {
             "evaluated mesh"
@@ -136,7 +221,9 @@ impl Edit {
             "scene, object, mesh or armature identity"
         } else if current.binding != s.binding {
             "armature binding"
-        } else if current.groups != s.groups {
+        } else if appended > self.additions().len()
+            || current.groups != s.groups[..self.original_groups + appended]
+        {
             "group order, mapping or locks"
         } else if current.bones != s.bones {
             "rest bones"

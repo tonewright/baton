@@ -4,6 +4,7 @@
 """Embed beside the consumer's __init__.py. All RNA access is synchronous."""
 from array import array
 import threading
+import weakref
 
 import bmesh
 import bpy
@@ -11,6 +12,7 @@ import numpy as np
 
 CONTRACT = 1
 CHECKED_INVERSE = 1
+GROUP_PLANS = 1
 
 
 def _main():
@@ -90,10 +92,11 @@ def _original(ob, kind, *, check_layer=True):
         raise ValueError("identity", f"include {ob.name} in the active view layer")
 
 
-def _capture(ob, evaluated, writing, low_memory):
+def _capture(ob, evaluated, writing, low_memory, refresh):
     # Never carry a caller's evaluated RNA handle across a depsgraph update.
     _original(ob, "MESH", check_layer=False)
-    bpy.context.view_layer.update()
+    if refresh:
+        bpy.context.view_layer.update()
     _original(ob, "MESH")
     if writing and (ob.data.users != 1 or not ob.is_editable or not ob.data.is_editable
                     or ob.override_library or ob.data.override_library):
@@ -147,13 +150,19 @@ def _capture(ob, evaluated, writing, low_memory):
                 offsets=offsets, members=members, weights=weights)
 
 
-def capture(ob, *, evaluated=False, low_memory=False, _writing=False):
+def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True):
     """Read original base geometry or inspect a modifier result with no write correspondence."""
     _main()
     try:
-        return _capture(ob, evaluated, _writing, low_memory)
+        return _capture(ob, evaluated, _writing, low_memory, _refresh)
     except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
         raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
+
+
+# Only synchronous main-thread writes may set this journal. Keep packed
+# columns intact and materialize an interrupted prefix only on failure.
+_journal = None
+_busy = False
 
 
 def _write(ob, runs):
@@ -164,10 +173,19 @@ def _write(ob, runs):
             group.remove(vertices)
         elif isinstance(value, bytes):
             add = group.add
-            for vertex, weight in zip(vertices, memoryview(value).cast("f"), strict=True):
-                add((vertex,), weight, "REPLACE")
+            count = 0
+            try:
+                for vertex, weight in zip(vertices, memoryview(value).cast("f"), strict=True):
+                    add((vertex,), weight, "REPLACE")
+                    count += 1
+            except BaseException:
+                if _journal is not None:
+                    _journal.append((index, raw[:4 * count]))
+                raise
         else:
             group.add(vertices, value, "REPLACE")
+        if _journal is not None:
+            _journal.append((index, raw))
 
 
 class Adapter:
@@ -194,33 +212,186 @@ class Adapter:
     def preflight(self, ob, edit, direction="apply"):
         """Check the exact write precondition without changing memberships."""
         undo = self._plan(edit, direction)
-        edit.check(capture(ob, _writing=True, low_memory=self._low_memory), undo)
+        _single(self, ob, edit, undo, True)
 
     def apply(self, ob, edit):
         """Check, apply and verify a single plan on the main thread."""
-        _apply(ob, edit, self._low_memory, self._plan(edit, "apply"))
+        _single(self, ob, edit, self._plan(edit, "apply"), False)
 
     def revert(self, ob, edit):
         """Require the full expected result before restoring the original."""
-        _apply(ob, edit, self._low_memory, self._plan(edit, "revert"))
+        _single(self, ob, edit, self._plan(edit, "revert"), False)
 
 
-def _apply(ob, edit, low_memory, undo):
-    def current():
-        return capture(ob, _writing=True, low_memory=low_memory)
+# VertexGroup has no session UID. Its address can be immediately recycled.
+# Invalidate delayed structural inverses on any observed target update.
+_receipts = weakref.WeakKeyDictionary()
 
-    batches = getattr(edit, "packed", edit.batches)
-    forward = batches(undo)
-    inverse = batches(not undo)
-    edit.check(current(), undo)
-    try:
-        _write(ob, forward)
-        edit.check(current(), not undo)
-    except BaseException as exc:
+
+def _invalidate(scene, depsgraph):
+    if not _receipts:
+        bpy.app.handlers.depsgraph_update_post.remove(_invalidate)
+        return
+    dirty = {update.id.original.session_uid for update in depsgraph.updates}
+    for edit, (ids, _) in list(_receipts.items()):
+        if dirty.intersection(ids):
+            _receipts.pop(edit, None)
+
+
+def clear_receipts():
+    """Discard this adapter module's structural receipts on extension unload."""
+    _main()
+    _receipts.clear()
+    handlers = bpy.app.handlers.depsgraph_update_post
+    if _invalidate in handlers:
+        handlers.remove(_invalidate)
+
+
+def _pointers(ob):
+    return tuple(g.as_pointer() for g in ob.vertex_groups)
+
+
+def _append(groups, name):
+    return groups.new(name=name)
+
+
+class _Step:
+    def __init__(self, adapter, ob, edit, undo):
+        self.ob, self.edit, self.undo = ob, edit, undo
+        self.low = adapter._low_memory
+        self.names = edit.additions()
+        batches = getattr(edit, "packed", edit.batches)
+        self.forward, self.inverse = batches(undo), batches(not undo)
+        self.written = []
+        self.phase = "groups" if self.names and not undo else "weights"
+
+    def read(self):
+        return capture(self.ob, low_memory=self.low, _writing=True, _refresh=False)
+
+    def begin(self):
+        state = self.read()
+        self.edit.check(state, self.undo)
+        self.ids = state["ids"][1:3]
+        if self.names:
+            self.count = len(self.names) if self.undo else 0
+            self.addresses = _pointers(self.ob)
+            self.base = len(self.addresses) - self.count
+            self.active = self.ob.vertex_groups.active_index if self.base else -1
+            if self.active >= self.base:
+                raise ValueError("stale", "select an original group before reverting additions")
+            self.ownership(self.undo)
+
+    def ownership(self, after):
+        if not self.names:
+            return
+        if _pointers(self.ob) != self.addresses:
+            raise ValueError("stale", "group identity changed")
+        if after and (_invalidate not in bpy.app.handlers.depsgraph_update_post
+                      or _receipts.get(self.edit) != (self.ids, self.addresses)):
+            raise ValueError("stale", "group ownership expired, inspect the target")
+        if self.base and self.ob.vertex_groups.active_index != self.active:
+            raise ValueError("stale", "active group changed")
+
+    def remember(self, after):
+        if not self.names:
+            return
+        if after:
+            handlers = bpy.app.handlers.depsgraph_update_post
+            if _invalidate not in handlers:
+                handlers.append(_invalidate)
+            _receipts[self.edit] = self.ids, self.addresses
+        else:
+            _receipts.pop(self.edit, None)
+
+    def resize(self, after):
+        groups = self.ob.vertex_groups
+        goal = len(self.names) if after else 0
+        while self.count != goal:
+            self.ownership(False)
+            if after:
+                name = self.names[self.count]
+                group = _append(groups, name)
+                self.addresses += (group.as_pointer(),)
+                self.count += 1
+                if group.index != self.base + self.count - 1 or group.name != name:
+                    raise ValueError("stale", "Blender changed the planned group name or index")
+            else:
+                last = groups[self.base + self.count - 1]
+                if last.name != self.names[self.count - 1]:
+                    raise ValueError("stale", "appended group changed before removal")
+                groups.remove(last)
+                self.addresses = self.addresses[:-1]
+                self.count -= 1
+            if self.base:
+                groups.active_index = self.active
+            self.ownership(False)
+        self.edit.check_prefix(self.read(), self.count)
+
+    def write(self):
+        global _journal
+        if self.names and not self.undo:
+            self.resize(True)
+        self.phase = "weights"
+        _journal = self.written
         try:
-            edit.check_target(current())
-            _write(ob, inverse)
-            edit.check(current(), undo)
-        except BaseException as recovery:
-            raise ValueError("rollback_failed", f"inspect weights before continuing ({exc}, {recovery})") from recovery
-        raise ValueError("rolled_back", f"original weights restored after {exc}") from exc
+            _write(self.ob, self.forward)
+        finally:
+            _journal = None
+        if self.names and self.undo:
+            self.edit.check_prefix(self.read(), self.count)
+            self.phase = "groups"
+            self.resize(False)
+        self.phase = "done"
+
+    def verify(self, after, *, initial=False):
+        self.edit.check(self.read(), after)
+        self.ownership(after and not initial)
+        if initial:
+            self.remember(after)
+
+    def restore(self, completed):
+        if completed:
+            self.verify(not self.undo)
+        else:
+            state = self.read()
+            self.ownership(False)
+            if self.phase == "groups":
+                self.edit.check_prefix(state, self.count)
+            else:
+                self.edit.check_progress(state, self.undo, self.written)
+        if self.names and self.undo:
+            if self.phase != "weights":
+                self.resize(True)
+        if self.undo or self.phase != "groups":
+            _write(self.ob, self.inverse)
+        if self.names and not self.undo:
+            self.edit.check_prefix(self.read(), self.count)
+            self.resize(False)
+
+
+def _single(adapter, ob, edit, undo, dry):
+    global _busy
+    if _busy:
+        raise ValueError("nested", "finish the current edit first")
+    _busy = True
+    try:
+        step = _Step(adapter, ob, edit, undo)
+        bpy.context.view_layer.update()
+        step.begin()
+        if dry:
+            return
+        try:
+            step.write()
+            bpy.context.view_layer.update()
+            step.verify(not undo, initial=True)
+        except BaseException as exc:
+            try:
+                bpy.context.view_layer.update()
+                step.restore(False)
+                bpy.context.view_layer.update()
+                step.verify(undo, initial=True)
+            except BaseException as recovery:
+                raise ValueError("rollback_failed", f"inspect weights before continuing ({exc}, {recovery})") from recovery
+            raise ValueError("rolled_back", f"original weights restored after {exc}") from exc
+    finally:
+        _busy = False

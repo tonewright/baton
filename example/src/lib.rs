@@ -73,10 +73,34 @@ fn inspect(data: &Bound<'_, PyAny>) -> PyResult<([f64; 3], Vec<[u32; 3]>)> {
         .map_err(diagnostic)
 }
 
+#[pyfunction]
+fn append(
+    data: &Bound<'_, PyAny>,
+    groups: Vec<(usize, String)>,
+    paint: bool,
+) -> PyResult<CheckedEdit> {
+    let s = copy(data)?;
+    let changes = if paint {
+        (0..groups.len())
+            .map(|i| Change {
+                vertex: i,
+                group: s.groups.len() + i,
+                value: Some(i as f32 * 0.5),
+            })
+            .collect()
+    } else {
+        vec![]
+    };
+    Edit::with_groups(s, groups, changes)
+        .map(CheckedEdit)
+        .map_err(diagnostic)
+}
+
 #[pymodule]
 fn tonewright_probe_v1(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("API", 1)?;
     baton::python::register(m)?;
+    m.add_function(wrap_pyfunction!(append, m)?)?;
     m.add_function(wrap_pyfunction!(prepare, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)
 }

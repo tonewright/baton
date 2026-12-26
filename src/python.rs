@@ -174,7 +174,7 @@ fn pack(edit: &Edit, undo: bool) -> Vec<(usize, Values, Vec<i32>)> {
 }
 
 /// Register on the product module so the adapter can check the local type.
-#[pyclass(frozen)]
+#[pyclass(frozen, weakref)]
 pub struct CheckedEdit(
     /// Owned plan returned to the adapter by the consumer's operation.
     pub Edit,
@@ -183,11 +183,47 @@ pub struct CheckedEdit(
 /// Expose the private edit type and exchange version on this consumer's module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("EXCHANGE", CONTRACT)?;
+    module.add("GROUP_PLANS", 1)?;
     module.add_class::<CheckedEdit>()
 }
 
 #[pymethods]
 impl CheckedEdit {
+    fn check_progress(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+    ) -> PyResult<()> {
+        let current = copy(data)?;
+        let mut written = Vec::new();
+        for (group, ids) in runs {
+            let (words, tail) = ids.as_bytes().as_chunks::<4>();
+            if !tail.is_empty() {
+                return Err(diagnostic(Error(
+                    "shape",
+                    "expected packed i32 vertices".into(),
+                )));
+            }
+            written.extend(words.iter().map(|&word| (group, i32::from_ne_bytes(word))));
+        }
+        current
+            .validate()
+            .and_then(|_| self.0.check_progress(&current, undo, &written))
+            .map_err(diagnostic)
+    }
+    fn additions(&self) -> Vec<String> {
+        self.0.additions().iter().map(|g| g.name.clone()).collect()
+    }
+
+    fn check_prefix(&self, data: &Bound<'_, PyAny>, appended: usize) -> PyResult<()> {
+        let current = copy(data)?;
+        current
+            .validate()
+            .and_then(|_| self.0.check_prefix(&current, appended))
+            .map_err(diagnostic)
+    }
+
     fn check_target(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
         let current = copy(data)?;
         current
