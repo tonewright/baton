@@ -1,9 +1,13 @@
 # Changelog
 
-## Unreleased
+## 0.2.2 — 2026-12-28
 
 - Reduced peak memory on meshes with shape keys. The default reader skips
   their coordinate layers when copying vertex groups into a temporary BMesh.
+- Added Blender checks for shape-key copies, base coordinates and meshes
+  without a deform layer. See [memory measurements](docs/MEMORY.md#shape-key-memory).
+- Named the weight scales and buffer limits used by the adapter and Rust
+  bridge. Exchange 1, the public API and the Python ABI floor are unchanged.
 
 ## 0.2.1 — 2026-12-28
 
