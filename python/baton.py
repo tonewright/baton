@@ -45,8 +45,18 @@ def _indices(mesh, name, domain, kind, rows, field, width):
     return _read(rows, field, width)
 
 
-def _columns(vertices, layer=None):
+def _columns(vertices, layer=None, pack=None):
     offsets, members, weights = array("i", [0]), array("i"), array("f")
+    if pack is None:
+        pack = _python_columns
+    pack(vertices, layer, offsets, members, weights)
+    if not members:
+        # Empty array.array can export an unaligned sentinel address on CPython 3.11.
+        return offsets, np.empty(0, np.intc), np.empty(0, np.float32)
+    return offsets, members, weights
+
+
+def _python_columns(vertices, layer, offsets, members, weights):
     member, weight, end = members.append, weights.append, offsets.append
     for index, vertex in enumerate(vertices):
         if vertex.index != index:
@@ -60,15 +70,11 @@ def _columns(vertices, layer=None):
             member(group)
             weight(value)
         end(len(members))
-    if not members:
-        # Empty array.array can export an unaligned sentinel address on CPython 3.11.
-        return offsets, np.empty(0, np.intc), np.empty(0, np.float32)
-    return offsets, members, weights
 
 
-def _memberships(mesh, low_memory):
+def _memberships(mesh, low_memory, pack):
     if low_memory:
-        return _columns(mesh.vertices)
+        return _columns(mesh.vertices, pack=pack)
     # BMDeformVert.items reads each variable-length row in C. Never write the
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
@@ -80,7 +86,7 @@ def _memberships(mesh, low_memory):
         if layer is None:
             return (np.zeros(len(mesh.vertices) + 1, np.intc),
                     np.empty(0, np.intc), np.empty(0, np.float32))
-        return _columns(bm.verts, layer)
+        return _columns(bm.verts, layer, pack)
     finally:
         bm.free()
 
@@ -96,7 +102,7 @@ def _original(ob, kind, *, check_layer=True):
         raise ValueError("identity", f"include {ob.name} in the active view layer")
 
 
-def _capture(ob, evaluated, writing, low_memory, refresh):
+def _capture(ob, evaluated, writing, low_memory, refresh, pack):
     # Never carry a caller's evaluated RNA handle across a depsgraph update.
     if refresh:
         _original(ob, "MESH", check_layer=False)
@@ -142,7 +148,7 @@ def _capture(ob, evaluated, writing, low_memory, refresh):
     if len(mesh.polygons):
         mesh.polygons.foreach_get("loop_start", faces[:-1])
     faces[-1] = len(mesh.loops)
-    offsets, members, weights = _memberships(mesh, low_memory)
+    offsets, members, weights = _memberships(mesh, low_memory, pack)
     return dict(contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated, metres_per_unit=scale,
                 mesh_world=_matrix(source.matrix_world), rig_world=_matrix(rig.matrix_world),
                 bones=bones, groups=groups,
@@ -154,11 +160,11 @@ def _capture(ob, evaluated, writing, low_memory, refresh):
                 offsets=offsets, members=members, weights=weights)
 
 
-def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True):
+def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True, _pack=None):
     """Read original base geometry or inspect a modifier result with no write correspondence."""
     _main()
     try:
-        return _capture(ob, evaluated, _writing, low_memory, _refresh)
+        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack)
     except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
         raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
 
@@ -236,12 +242,17 @@ class Adapter:
         self._native = native
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
+        self._pack = getattr(native, "_deform_columns", None)
+
+    def _read(self, ob, *, evaluated=False, writing=False, refresh=False):
+        return capture(ob, evaluated=evaluated, low_memory=self._low_memory,
+                       _writing=writing, _refresh=refresh, _pack=self._pack)
 
     def capture(self, ob, *, evaluated=False, selection=False):
         """Use the same membership reader as preflight, readback and rollback."""
         if selection and evaluated:
             raise ValueError("evaluated", "capture selection on the original mesh")
-        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory)
+        data = self._read(ob, evaluated=evaluated, refresh=True)
         if selection:
             data["selection"] = _selection(ob)
         return data
@@ -372,7 +383,7 @@ class _Step:
         self.create_only = direction == "create_groups"
         self.selection = selection
         self.ob, self.edit = ob, edit
-        self.low = adapter._low_memory
+        self.adapter = adapter
         self.names = edit.additions()
         batches = getattr(edit, "packed", edit.batches)
         if self.create_only:
@@ -384,7 +395,7 @@ class _Step:
         self.phase = "groups" if self.names and not self.undo else "weights"
 
     def read(self):
-        return capture(self.ob, low_memory=self.low, _writing=True, _refresh=False)
+        return self.adapter._read(self.ob, writing=True)
 
     def begin(self):
         state = self.read()
@@ -600,7 +611,7 @@ def _transaction(adapter, items, guards, direction, dry):
     def sources():
         nonlocal guard_index
         for guard_index, (ob, guard, selection) in enumerate(dependencies):
-            guard.check(capture(ob, low_memory=adapter._low_memory, _refresh=False))
+            guard.check(adapter._read(ob))
             _check_selection(ob, selection)
         guard_index = None
 

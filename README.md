@@ -90,10 +90,13 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
+Use `adapter.capture(mesh)` for [native membership packing](docs/PERFORMANCE.md#single-mesh-measurements).
+The adapter uses the same reader for preview, preflight, verification and recovery.
+
 | Blender on Windows x64 | Apply to three meshes | Peak process commit through recovery |
 | :--- | ---: | ---: |
-| 4.5.9 LTS | 2.02 s | 334 MiB |
-| 5.1.2 | 2.05 s | 446 MiB |
+| 4.5.9 LTS | 1.37 s | 351 MiB |
+| 5.1.2 | 1.63 s | 441 MiB |
 
 [Three-run medians](docs/PERFORMANCE.md#batch-measurements) with the default BMesh reader,
 one guarded source and three targets of 50,000 vertices each. Apply includes validation,

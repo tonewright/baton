@@ -148,7 +148,8 @@ python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
 
-`--profile` adds [50k and 100k varied skins](PERFORMANCE.md).
+`--profile` compares Python and native membership packing on the same
+[50k and 100k meshes](PERFORMANCE.md).
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.
 `--batch-profile` measures [three targets and one guarded source](PERFORMANCE.md#batch-measurements) per reader.

@@ -16,5 +16,5 @@ def unregister():
 
 
 def swap(mesh):
-    edit, _, _ = native.prepare(baton.capture(mesh))
+    edit, _, _ = native.prepare(adapter.capture(mesh))
     adapter.apply(mesh, edit)

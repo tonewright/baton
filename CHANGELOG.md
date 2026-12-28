@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Accelerated sparse weight capture for both membership readers, including
+  preflight, readback and recovery. Use `adapter.capture(mesh)` with a
+  rebuilt wheel and matching adapter. Exchange 1 is unchanged.
+
 ## 0.2.0 — 2026-12-28
 
 Exchange 1 is unchanged. [Upgrade the adapter and wheel together](docs/TRANSACTIONS.md#compatibility).

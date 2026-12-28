@@ -68,6 +68,12 @@ BMesh throughout the transaction, use one `baton.Adapter(native, low_memory=True
 for capture and writes. Both readers sort memberships by group and read
 topology from the requested mesh.
 
+With the matching wheel, the adapter packs sparse rows in Rust on Blender's
+main thread. It sorts one vertex at a time and appends native-endian blocks
+to Python arrays. Temporary output buffers hold up to 64 KiB per column.
+The module-level `baton.capture` and adapters with a v0.2.0 wheel use the
+Python implementation. Both produce the same writable columns.
+
 Keep the buffers stable during `baton::python::copy`, including against
 native writers outside the GIL. PyO3 copies every column and extracts owned
 metadata. Buffer exports end before the call returns. Move the owned snapshot

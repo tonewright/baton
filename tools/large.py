@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Profile the installed probe in the same isolated process as the live checks."""
 from statistics import median
-from time import perf_counter
+from time import perf_counter, thread_time
 import tracemalloc
 from unittest.mock import patch
 
@@ -47,7 +47,7 @@ def verify(data, expected):
     np.testing.assert_array_equal(data["offsets"], np.searchsorted(rows, np.arange(len(expected)+1)))
 
 
-def sample(mesh):
+def sample(mesh, adapter):
     times = {}
 
     def timed(key, method):
@@ -59,11 +59,15 @@ def sample(mesh):
         return run
 
     with patch.object(baton, "_memberships", timed("sparse", baton._memberships)):
-        data = timed("capture", baton.capture)(mesh)
+        start = thread_time()
+        data = timed("capture", adapter.capture)(mesh)
+        times["capture_cpu"] = thread_time() - start
     plan, times["convert"], times["transfer"] = native.prepare(data)
     with (patch.object(baton, "capture", timed("recapture", baton.capture)),
           patch.object(baton, "_write", timed("write", baton._write))):
-        timed("apply", probe.adapter.apply)(mesh, plan)
+        start = thread_time()
+        timed("apply", adapter.apply)(mesh, plan)
+        times["apply_cpu"] = thread_time() - start
     times["other_apply"] = times["apply"] - times["recapture"] - times["write"]
     return data, times
 
@@ -130,21 +134,27 @@ def partial_write(mesh, original, adapter=probe.adapter):
 
 
 def profile(rig):
+    # Alternate which reader sees the original weights on the same live mesh.
+    with patch.object(native, "_deform_columns", None):
+        fallback = baton.Adapter(native)
+    readers = (("python", fallback), ("native", probe.adapter))
     for width, height, levels in ((250, 200, 256), (400, 250, 131072)):
         mesh, original = grid(rig, width, height, levels)
         swapped = original[:, [2, 1, 0, 3]]
-        samples = []
+        samples = {name: [] for name, _ in readers}
         for i in range(4):
-            data, times = sample(mesh)
-            verify(data, swapped if i % 2 else original)
-            if i:
-                samples.append(times)
-        restored = baton.capture(mesh)
+            for j, (name, adapter) in enumerate(readers[::-1] if i % 2 else readers):
+                data, times = sample(mesh, adapter)
+                verify(data, swapped if j else original)
+                if i:
+                    samples[name].append(times)
+        restored = probe.adapter.capture(mesh)
         verify(restored, original)
         distinct = sum(np.unique(col[col >= 0]).size for col in original[:, [0, 2]].T)
-        print("Profile", len(original), "vertices", len(data["weights"]), "memberships",
-              distinct, "distinct group/value pairs, median ms",
-              {k: round(median(s[k] for s in samples)*1000, 3) for k in samples[0]}, flush=True)
+        for name, runs in samples.items():
+            print("Profile", name, len(original), "vertices", len(data["weights"]), "memberships",
+                  distinct, "distinct group/value pairs, median ms",
+                  {k: round(median(s[k] for s in runs)*1000, 3) for k in runs[0]}, flush=True)
         batch_storage(native.prepare(restored)[0])
         if levels > len(original):
             partial_write(mesh, original)
