@@ -84,6 +84,27 @@ def batch_storage(plan):
         tracemalloc.stop()
     print("Forward / inverse runs", len(forward), len(inverse), "traced peak bytes", peak)
 
+    # Count Blender calls and trace temporary writer storage separately from
+    # the packed payloads. No scene changes or RNA allocations in this sample.
+    class Counter:
+        calls = 0
+
+        def add(self, *args):
+            self.calls += 1
+
+        remove = add
+
+    counter = Counter()
+    counter.vertex_groups = dict.fromkeys((g for g, _, _ in forward), counter)
+    tracemalloc.start()
+    try:
+        baton._write(counter, forward, baton._Journal())
+        _, temporary = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    scalar_calls = sum(len(raw)//4 if isinstance(w, bytes) else 1 for _, w, raw in forward)
+    print("Writer calls scalar / default", scalar_calls, counter.calls, "traced peak bytes", temporary)
+
 
 def partial_write(mesh, original, adapter=probe.adapter):
     plan = native.prepare(adapter.capture(mesh))[0]
@@ -133,19 +154,82 @@ def partial_write(mesh, original, adapter=probe.adapter):
     np.testing.assert_array_equal(actual, original)
 
 
+def interrupted_blocks(rig, adapter, refused):
+    # All three passes have several distinct runs in both directions.
+    mesh, original = grid(rig, 100, 150, 1 << 23)
+    # Cover very small normals and neighboring f32s around a stage boundary.
+    for i, value in enumerate((0., 2**-120, 0.5 - 2**-25, 0.5, 0.5 + 2**-24, 1.)):
+        mesh.vertex_groups["tip"].add((i,), value, "REPLACE")
+        original[i, 0] = value
+    mesh.vertex_groups["mask"].lock_weight = True
+    swapped = original[:, [2, 1, 0, 3]]
+    edit = native.prepare(adapter.capture(mesh))[0]
+    block = baton._write_block
+
+    def interrupt(method, stage, code, *, conflict=False, silent=False):
+        calls = blocks = 0
+
+        def inject(add, group, ids, values, journal):
+            nonlocal blocks
+            blocks += 1
+            if blocks != (1 if silent else 2):
+                return block(add, group, ids, values, journal)
+
+            def write(vertices, value, mode):
+                nonlocal calls
+                level = 0 if mode == "REPLACE" else (1 if value >= 2**-18 else 2)
+                if level == stage:
+                    calls += 1
+                    if calls == 3:
+                        if silent:
+                            return
+                        if conflict:
+                            add((vertices[0],), 0.625, "REPLACE")
+                            changed.append((group, vertices[0]))
+                        raise RuntimeError("interrupted weight block")
+                add(vertices, value, mode)
+            return block(write, group, ids, values, journal)
+
+        changed = []
+        with patch.object(baton, "_write_block", inject):
+            refused(code, method, mesh, edit)
+        assert calls >= 3
+        if conflict:
+            group, vertex = changed[0]
+            assert mesh.vertex_groups[group].weight(vertex) == 0.625
+        assert mesh.vertex_groups["mask"].lock_weight
+
+    for method, expected in ((adapter.apply, original), (adapter.revert, swapped)):
+        for phase in range(3):
+            interrupt(method, phase, "rolled_back")
+            verify(adapter.capture(mesh), expected)
+        method(mesh, edit)
+    verify(adapter.capture(mesh), original)
+    interrupt(adapter.apply, 1, "rollback_failed", conflict=True)
+    # A fresh plan is necessary after an unattributed change.
+    edit = native.prepare(adapter.capture(mesh))[0]
+    interrupt(adapter.apply, 2, "rollback_failed", silent=True)
+    data = mesh.data
+    bpy.data.objects.remove(mesh, do_unlink=True)
+    bpy.data.meshes.remove(data)
+
+
 def profile(rig):
-    # Alternate which reader sees the original weights on the same live mesh.
+    # Compare one change at a time. Each configuration sees both directions.
     with patch.object(native, "_deform_columns", None):
         fallback = baton.Adapter(native)
-    readers = (("python", fallback), ("native", probe.adapter))
+    cases = (("python", fallback), ("native", probe.adapter), ("scalar", probe.adapter))
+    block = baton._write_block
     for width, height, levels in ((250, 200, 256), (400, 250, 131072)):
         mesh, original = grid(rig, width, height, levels)
         swapped = original[:, [2, 1, 0, 3]]
-        samples = {name: [] for name, _ in readers}
+        samples = {name: [] for name, _ in cases}
         for i in range(4):
-            for j, (name, adapter) in enumerate(readers[::-1] if i % 2 else readers):
-                data, times = sample(mesh, adapter)
-                verify(data, swapped if j else original)
+            for j, (name, adapter) in enumerate(cases):
+                writer = (lambda *_: False) if name == "scalar" else block
+                with patch.object(baton, "_write_block", writer):
+                    data, times = sample(mesh, adapter)
+                verify(data, swapped if (i+j) % 2 else original)
                 if i:
                     samples[name].append(times)
         restored = probe.adapter.capture(mesh)

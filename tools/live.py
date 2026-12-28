@@ -172,6 +172,11 @@ def packed_parity():
     refused("progress", plan.check_progress, initial, False, [(0, array("i", [-1]).tobytes())])
     journal = [(g, raw) for g, _, raw in plan.packed(False)]
     refused("progress", plan.check_progress, initial, False, journal + journal[:1])
+    group, ids = journal[0]
+    refused("shape", plan._check_partial, initial, False, [], group, b"x", b"")
+    refused("progress", plan._check_partial, initial, False, journal, group, ids, b"")
+    removal, _, removed = next(run for run in plan.packed(False) if run[1] is None)
+    refused("progress", plan._check_partial, initial, False, [], removal, b"", removed)
     probe.adapter.apply(mesh, plan)
     plan.check_progress(baton.capture(mesh), False, journal)
     inverse = [(g, raw) for g, _, raw in plan.packed(True)]
@@ -475,17 +480,19 @@ for low in (False, True):
     transactions["grouped_batch"](adapter, fixture, rig, weights)
     transactions["provision"](adapter, fixture, rig, weights)
     transactions["selection"](adapter, fixture, rig, weights, refused)
+scripts = Path(__file__).parent
+large = runpy.run_path(str(scripts / "large.py"))
 if "--memory" in sys.argv:
-    scripts = Path(__file__).parent
-    large = runpy.run_path(str(scripts / "large.py"))
     memory = runpy.run_path(str(scripts / "memory.py"))
     if sys.argv[-1].startswith("batch-"):
         transactions["profile"](rig, large, memory["counters"], sys.argv[-1])
     else:
         memory["measure"](rig, large, sys.argv[-1])
 else:
+    for low in (False, True):
+        large["interrupted_blocks"](rig, baton.Adapter(native, low_memory=low), refused)
     measure()
 if "--profile" in sys.argv:
-    runpy.run_path(str(Path(__file__).with_name("large.py")))["profile"](rig)
+    large["profile"](rig)
 print("Baton live checks passed")
 (home / "passed").touch()

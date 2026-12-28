@@ -172,6 +172,72 @@ def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=T
 _BUSY = '_baton_active_transaction'
 
 
+# A single interrupted block can contain two adjacent stages of a weight.
+# Keep the normal journal compact. Copy partial vertex lists only on failure.
+class _Journal(list):
+    partial = None
+
+    def interrupt(self, group, stage, ids, count):
+        done = bytes(ids[:count])
+        if stage == 0:
+            if count:
+                self.partial = group, done, b""
+        elif stage == 1:
+            self.partial = group, bytes(ids[count:]), done
+        else:
+            self.append((group, done))
+            self.partial = group, b"", bytes(ids[count:])
+
+
+_BLOCK = 8192
+
+
+def _write_block(add, group, vertices, weights, journal):
+    # The first two terms contain nine fractional bits each. Adding the
+    # remaining f32 bits last reconstructs the exact destination. Never
+    # normalize, round the final weight or change membership by subtraction.
+    w = np.frombuffer(weights, np.float32)
+    ids = np.frombuffer(vertices, np.intc)
+    bits = w.view(np.uint32)
+    if np.any((bits > 0) & (bits < 0x00800000)):
+        return False  # Avoid subnormal arithmetic on hosts that flush to zero.
+    base = np.floor(w * 512.) / 512.
+    middle = np.floor(w * 262144.) / 262144.
+    tail = w - middle
+    tail_order = None
+    if tail.any():
+        tail_order = tail.argsort(kind="stable")
+        tail = tail[tail_order]
+        # Too many distinct remainders would make extra calls unprofitable.
+        if np.count_nonzero(tail[1:] != tail[:-1]) > len(w) // 4:
+            return False
+
+    stage, active, start = 0, vertices, 0
+    try:
+        # The base is already in runs from the packed weight sort.
+        for i, part in enumerate((base, middle - base, tail)):
+            if i and not part.any():
+                continue
+            order = None
+            if i == 1:
+                order = part.argsort(kind="stable")
+                part = part[order]
+            elif i == 2:
+                order = tail_order
+            stage, active, start = i, vertices if order is None else memoryview(ids[order]), 0
+            values = memoryview(part)
+            ends = (np.flatnonzero(part[1:] != part[:-1]) + 1).tolist()
+            ends.append(len(part))
+            for end in ends:
+                if not i or values[start]:
+                    add(active[start:end], values[start], "ADD" if i else "REPLACE")
+                start = end
+    except BaseException:
+        journal.interrupt(group, stage, active, start)
+        raise
+    return True
+
+
 def _write(ob, runs, journal):
     # Keep packed columns intact. Only an interrupted run needs a prefix copy.
     # Recovery writes have no journal because recovery never recurses.
@@ -184,9 +250,19 @@ def _write(ob, runs, journal):
             add = group.add
             count = 0
             try:
-                for vertex, weight in zip(vertices, memoryview(value).cast("f"), strict=True):
-                    add((vertex,), weight, "REPLACE")
-                    count += 1
+                weights = memoryview(value).cast("f")
+                if len(weights) != len(vertices):
+                    raise ValueError("shape", "expected one packed weight per vertex")
+                for start in range(0, len(vertices), _BLOCK):
+                    ids = vertices[start:start + _BLOCK]
+                    values = weights[start:start + _BLOCK]
+                    if (len(ids) >= _BLOCK // 2 and isinstance(journal, _Journal)
+                            and _write_block(add, index, ids, values, journal)):
+                        count += len(ids)
+                        continue
+                    for vertex, weight in zip(ids, values, strict=True):
+                        add((vertex,), weight, "REPLACE")
+                        count += 1
             except BaseException:
                 if journal is not None and count:
                     journal.append((index, raw[:4 * count]))
@@ -391,7 +467,7 @@ class _Step:
                 raise ValueError("group_plan", "approve only missing groups with no weight changes")
         elif not dry:
             self.forward, self.inverse = batches(self.undo), batches(not self.undo)
-        self.written = []
+        self.written = _Journal() if hasattr(edit, "_check_partial") else []
         self.phase = "groups" if self.names and not self.undo else "weights"
 
     def read(self):
@@ -488,6 +564,7 @@ class _Step:
             self.remember(after)
 
     def restore(self, completed):
+        partial = getattr(self.written, "partial", None)
         if completed:
             self.verify(not self.undo)
         else:
@@ -495,12 +572,14 @@ class _Step:
             self.ownership(False)
             if self.phase == "groups":
                 self.edit.check_prefix(state, self.count)
+            elif partial is not None:
+                self.edit._check_partial(state, self.undo, self.written, *partial)
             else:
                 self.edit.check_progress(state, self.undo, self.written)
         if self.phase == "groups" and self.undo:
             # Recreate the removed suffix before restoring its memberships.
             self.resize(True)
-        elif not completed and not self.written:
+        elif not completed and not self.written and partial is None:
             # The journal check proved the weights are still at entry.
             if self.names and not self.undo and self.count:
                 self.resize(False)

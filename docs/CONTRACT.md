@@ -107,10 +107,30 @@ changes. A fresh capture must match every field, including memberships,
 units, transforms, binding and ordered topology. Writes require editable,
 single-user mesh data without overrides.
 
+### Writing distinct values
+
+Blender accepts one weight for many vertices in `VertexGroup.add`. For
+packed runs with many distinct weights, the adapter processes at most
+8,192 vertices at once. For each target weight `w`, it computes two
+binary prefixes, `a = floor(w × 512) / 512` and
+`b = floor(w × 262144) / 262144`. It groups equal components and calls
+Blender to replace with `a`, then add `b - a` and `w - b`. It skips zero
+additions. Each prefix retains leading bits of the original f32, so both
+additions have exactly representable results. A zero replacement still
+creates a membership.
+
+Short blocks, subnormal weights and blocks with too many distinct
+remainders use the original per-vertex replacements. Recovery always
+uses direct replacements and removals. The batch encodings are unchanged.
+
 ### Verify and recover
 
 Baton reads back the result and compares it with the expected snapshot.
 On failure it checks which writes completed before attempting recovery.
+A partially written block records which vertex IDs reached each prefix.
+Rust derives the corresponding weights from the plan in the requested
+direction and verifies the whole snapshot. Any unexplained difference
+prevents an inverse on that target.
 A verified rollback restores memberships and weights. Blender may store
 the entries in a different internal order.
 

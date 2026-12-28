@@ -233,22 +233,47 @@ impl CheckedEdit {
         undo: bool,
         runs: Vec<(usize, Bound<'_, PyBytes>)>,
     ) -> PyResult<()> {
-        if runs.iter().any(|(_, ids)| ids.as_bytes().len() % 4 != 0) {
+        self._check_partial(data, undo, runs, 0, &[], &[])
+    }
+
+    fn _check_partial(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+        group: usize,
+        base: &[u8],
+        middle: &[u8],
+    ) -> PyResult<()> {
+        if runs
+            .iter()
+            .map(|(_, ids)| ids.as_bytes())
+            .chain([base, middle])
+            .any(|ids| ids.len() % 4 != 0)
+        {
             return Err(diagnostic(Error(
                 "shape",
                 "expected packed i32 vertices".into(),
             )));
         }
         // Consume immutable bytes while attached. No expanded per-vertex journal.
-        let written = runs.iter().flat_map(|(group, ids)| {
-            ids.as_bytes()
-                .as_chunks::<4>()
+        fn vertices(group: usize, ids: &[u8]) -> impl Iterator<Item = (usize, i32)> + '_ {
+            ids.as_chunks::<4>()
                 .0
                 .iter()
-                .map(move |&word| (*group, i32::from_ne_bytes(word)))
-        });
+                .map(move |&word| (group, i32::from_ne_bytes(word)))
+        }
+        let written = runs
+            .iter()
+            .flat_map(|(group, ids)| vertices(*group, ids.as_bytes()));
         self.0
-            .check_progress_iter(&validated_copy(data)?, undo, written)
+            .check_progress_iter(
+                &validated_copy(data)?,
+                undo,
+                written,
+                vertices(group, base),
+                vertices(group, middle),
+            )
             .map_err(diagnostic)
     }
 

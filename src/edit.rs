@@ -27,6 +27,25 @@ impl WeightKey {
     }
 }
 
+#[derive(Clone, Copy)]
+enum Stage {
+    Full,
+    Base,
+    Middle,
+}
+
+impl Stage {
+    fn weight(self, destination: WeightKey) -> WeightKey {
+        // Match the exact binary prefixes used by _write_block.
+        let scale = match self {
+            Self::Full => return destination,
+            Self::Base => 512.0,
+            Self::Middle => 262_144.0,
+        };
+        WeightKey::new(destination.value().map(|w| (w * scale).floor() / scale))
+    }
+}
+
 #[derive(Debug)]
 struct Delta {
     vertex: i32,
@@ -149,7 +168,7 @@ impl Edit {
     pub fn check(&self, current: &Snapshot, after: bool) -> Result<()> {
         self.check_structure(current, if after { self.additions().len() } else { 0 })?;
         if after && !self.changes.is_empty() {
-            return self.check_weights(&current.weights, |_| true);
+            return self.check_weights(&current.weights, |_, c| c.after);
         }
         if current.weights != self.before.weights {
             return Err(Self::stale_weights());
@@ -166,7 +185,11 @@ impl Edit {
 
     // Merge the original rows and selected deltas directly against the
     // observed stream. Only the validated original supplies slice indices.
-    fn check_weights(&self, current: &Weights, applied: impl Fn(usize) -> bool) -> Result<()> {
+    fn check_weights(
+        &self,
+        current: &Weights,
+        expected: impl Fn(usize, &Delta) -> WeightKey,
+    ) -> Result<()> {
         let old = &self.before.weights;
         if current.offsets.len() != old.offsets.len()
             || current.offsets[0] != 0
@@ -191,8 +214,7 @@ impl Edit {
                     k += 1;
                 }
                 k += usize::from(c.before.value().is_some());
-                let expected = if applied(i) { c.after } else { c.before };
-                if let Some(weight) = expected.value()
+                if let Some(weight) = expected(i, c).value()
                     && observed.next() != Some((c.group, weight))
                 {
                     return Err(Self::stale_weights());
@@ -244,7 +266,7 @@ impl Edit {
         undo: bool,
         written: &[(usize, i32)],
     ) -> Result<()> {
-        self.check_progress_iter(current, undo, written.iter().copied())
+        self.check_progress_iter(current, undo, written.iter().copied(), [], [])
     }
 
     pub(crate) fn check_progress_iter(
@@ -252,20 +274,40 @@ impl Edit {
         current: &Snapshot,
         undo: bool,
         written: impl Iterator<Item = (usize, i32)>,
+        base: impl IntoIterator<Item = (usize, i32)>,
+        middle: impl IntoIterator<Item = (usize, i32)>,
     ) -> Result<()> {
         self.check_structure(current, self.additions().len())?;
-        let mut done = vec![false; self.changes.len()];
-        for (group, vertex) in written {
+        let mut done = vec![None; self.changes.len()];
+        let entries = written
+            .map(|id| (id, Stage::Full))
+            .chain(base.into_iter().map(|id| (id, Stage::Base)))
+            .chain(middle.into_iter().map(|id| (id, Stage::Middle)));
+        let destination = |c: &Delta| if undo { c.before } else { c.after };
+        for ((group, vertex), stage) in entries {
             let i = self
                 .changes
                 .binary_search_by_key(&(vertex, group), |c| (c.vertex, c.group as usize))
                 .map_err(|_| Error("progress", "unplanned destination".into()))?;
-            if std::mem::replace(&mut done[i], true) {
+            if !matches!(stage, Stage::Full) && destination(&self.changes[i]).value().is_none() {
+                return Err(Error("progress", "cannot split a removal".into()));
+            }
+            if done[i].replace(stage).is_some() {
                 return Err(Error("progress", "repeated destination".into()));
             }
         }
-        // Inverse progress starts with all changes applied.
-        self.check_weights(&current.weights, |i| done[i] != undo)
+        // Derive intermediate values from the immutable plan. The journal
+        // identifies completed calls, never supplies replacement weights.
+        self.check_weights(&current.weights, |i, c| match done[i] {
+            None => {
+                if undo {
+                    c.after
+                } else {
+                    c.before
+                }
+            }
+            Some(stage) => stage.weight(destination(c)),
+        })
     }
 
     fn check_structure(&self, current: &Snapshot, appended: usize) -> Result<()> {
@@ -335,7 +377,24 @@ impl Edit {
 
 #[cfg(test)]
 mod tests {
-    use super::{Delta, WeightKey};
+    use super::{Delta, Stage, WeightKey};
+
+    #[test]
+    fn exact_write_prefixes_fit_the_existing_progress_budget() {
+        assert_eq!(size_of::<Option<Stage>>(), size_of::<bool>());
+        for exp in 1..127 {
+            for mantissa in [0, 1, 0x123456, 0x7ffffe, 0x7fffff] {
+                let w = f32::from_bits(exp << 23 | mantissa);
+                let key = WeightKey::new(Some(w));
+                let base = Stage::Base.weight(key).value().unwrap();
+                let middle = Stage::Middle.weight(key).value().unwrap();
+                assert!(base <= middle && middle <= w);
+                assert_eq!((base + (middle - base)).to_bits(), middle.to_bits());
+                assert_eq!((middle + (w - middle)).to_bits(), w.to_bits());
+                assert_eq!(Stage::Full.weight(key), key);
+            }
+        }
+    }
 
     #[test]
     fn compact_deltas_preserve_absence_and_exact_weight_bits() {

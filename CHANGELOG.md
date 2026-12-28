@@ -5,6 +5,9 @@
 - Accelerated sparse weight capture for both membership readers, including
   preflight, readback and recovery. Use `adapter.capture(mesh)` with a
   rebuilt wheel and matching adapter. Exchange 1 is unchanged.
+- Batched large sets of distinct weights in Apply and Revert. The adapter
+  preserves exact f32 values and checks interrupted batches against the
+  original plan before recovery.
 
 ## 0.2.0 — 2026-12-28
 
