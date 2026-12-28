@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.2.1 — 2026-12-28
 
 - Accelerated sparse weight capture for both membership readers, including
   preflight, readback and recovery. Use `adapter.capture(mesh)` with a
