@@ -52,6 +52,7 @@ def archive(files):
     with zipfile.ZipFile(stream, "w") as out:
         for name, data in files.items():
             entry = zipfile.ZipInfo(name)
+            # ZIP host 3 is Unix. The high 16 bits store a regular file with mode 0644.
             entry.create_system = 3
             entry.external_attr = 0o100644 << 16
             out.writestr(entry, data, compress_type=zipfile.ZIP_DEFLATED)

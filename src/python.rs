@@ -134,9 +134,16 @@ pub fn copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
 type Batch = (usize, Option<f32>, Py<PyBytes>);
 type PackedBatch = (usize, Py<PyAny>, Py<PyBytes>);
 
-fn bytes(py: Python<'_>, words: impl ExactSizeIterator<Item = [u8; 4]>) -> PyResult<Py<PyBytes>> {
-    let data = PyBytes::new_with(py, words.len() * 4, |b| {
-        for (chunk, word) in b.chunks_exact_mut(4).zip(words) {
+// Packed indices and weights each occupy one native-endian word.
+const WORD_BYTES: usize = size_of::<i32>();
+type PackedWord = [u8; WORD_BYTES];
+
+fn bytes(
+    py: Python<'_>,
+    words: impl ExactSizeIterator<Item = PackedWord>,
+) -> PyResult<Py<PyBytes>> {
+    let data = PyBytes::new_with(py, words.len() * WORD_BYTES, |b| {
+        for (chunk, word) in b.chunks_exact_mut(WORD_BYTES).zip(words) {
             chunk.copy_from_slice(&word);
         }
         Ok(())
@@ -249,7 +256,7 @@ impl CheckedEdit {
             .iter()
             .map(|(_, ids)| ids.as_bytes())
             .chain([base, middle])
-            .any(|ids| ids.len() % 4 != 0)
+            .any(|ids| ids.len() % WORD_BYTES != 0)
         {
             return Err(diagnostic(Error(
                 "shape",
@@ -258,7 +265,7 @@ impl CheckedEdit {
         }
         // Consume immutable bytes while attached. No expanded per-vertex journal.
         fn vertices(group: usize, ids: &[u8]) -> impl Iterator<Item = (usize, i32)> + '_ {
-            ids.as_chunks::<4>()
+            ids.as_chunks::<WORD_BYTES>()
                 .0
                 .iter()
                 .map(move |&word| (group, i32::from_ne_bytes(word)))
@@ -332,15 +339,16 @@ impl CheckedEdit {
     }
 }
 
-// Keep at most 64 KiB of staging data per column, even for the low-memory
-// reader. array.frombytes copies into the same mutable format as the fallback.
+// Both readers stage up to 64 KiB per column before copying to array.array.
+const COLUMN_BUFFER_WORDS: usize = (64 * 1024) / WORD_BYTES;
+
 #[derive(Default)]
-struct Column(Vec<[u8; 4]>);
+struct Column(Vec<PackedWord>);
 
 impl Column {
-    fn push(&mut self, out: &Bound<'_, PyAny>, word: [u8; 4]) -> PyResult<()> {
+    fn push(&mut self, out: &Bound<'_, PyAny>, word: PackedWord) -> PyResult<()> {
         self.0.push(word);
-        if self.0.len() == 16_384 {
+        if self.0.len() == COLUMN_BUFFER_WORDS {
             self.flush(out)?;
         }
         Ok(())

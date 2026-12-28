@@ -211,6 +211,8 @@ def batch(adapter, fixture, rig, weights, other):
                 assert exc.args[0] == "nested"
             else:
                 raise AssertionError("nested transaction")
+        # Fail after the third forward write. During the second inverse
+        # write (call five), change the target that was restored first.
         if len(calls) == 3:
             raise RuntimeError("recover")
         if len(calls) == 5:

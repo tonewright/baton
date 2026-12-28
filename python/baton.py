@@ -193,6 +193,8 @@ class _Journal:
             edit._check_partial(state, undo, self.runs, *self.partial)
 
     def interrupt(self, group, stage, ids, count):
+        # Stages 0, 1 and 2 write the base, middle and tail in order.
+        # Count only vertices whose write calls returned before the failure.
         done = bytes(ids[:count])
         if stage == 0:
             if count:
@@ -204,7 +206,15 @@ class _Journal:
             self.partial = group, b"", bytes(ids[count:])
 
 
-_BLOCK = 8192
+# Bound sorting work and keep short blocks on the scalar path.
+_WRITE_BLOCK_SIZE = 8192
+_MIN_BATCH_SIZE = _WRITE_BLOCK_SIZE // 2
+_MIN_VERTICES_PER_TAIL_CHANGE = 4
+_MIN_NORMAL_F32_BITS = 0x00800000
+
+# Match Stage::weight in Rust so recovery can verify each binary prefix.
+_BASE_SCALE = 2.0**9
+_MIDDLE_SCALE = _BASE_SCALE * _BASE_SCALE
 
 
 def _write_block(add, group, vertices, weights, journal):
@@ -214,17 +224,17 @@ def _write_block(add, group, vertices, weights, journal):
     w = np.frombuffer(weights, np.float32)
     ids = np.frombuffer(vertices, np.intc)
     bits = w.view(np.uint32)
-    if np.any((bits > 0) & (bits < 0x00800000)):
+    if np.any((bits > 0) & (bits < _MIN_NORMAL_F32_BITS)):
         return False  # Avoid subnormal arithmetic on hosts that flush to zero.
-    base = np.floor(w * 512.0) / 512.0
-    middle = np.floor(w * 262_144.0) / 262_144.0
+    base = np.floor(w * _BASE_SCALE) / _BASE_SCALE
+    middle = np.floor(w * _MIDDLE_SCALE) / _MIDDLE_SCALE
     tail = w - middle
     tail_order = None
     if tail.any():
         tail_order = tail.argsort(kind="stable")
         tail = tail[tail_order]
         # Too many distinct remainders would make extra calls unprofitable.
-        if np.count_nonzero(tail[1:] != tail[:-1]) > len(w) // 4:
+        if np.count_nonzero(tail[1:] != tail[:-1]) > len(w) // _MIN_VERTICES_PER_TAIL_CHANGE:
             return False
 
     stage, active, start = 0, vertices, 0
@@ -269,10 +279,10 @@ def _write(ob, runs, journal):
                 weights = memoryview(value).cast("f")
                 if len(weights) != len(vertices):
                     raise ValueError("shape", "expected one packed weight per vertex")
-                for start in range(0, len(vertices), _BLOCK):
-                    ids = vertices[start:start + _BLOCK]
-                    values = weights[start:start + _BLOCK]
-                    if (len(ids) >= _BLOCK // 2 and journal is not None and journal.can_split
+                for start in range(0, len(vertices), _WRITE_BLOCK_SIZE):
+                    ids = vertices[start:start + _WRITE_BLOCK_SIZE]
+                    values = weights[start:start + _WRITE_BLOCK_SIZE]
+                    if (len(ids) >= _MIN_BATCH_SIZE and journal is not None and journal.can_split
                             and _write_block(add, index, ids, values, journal)):
                         count += len(ids)
                         continue
@@ -281,7 +291,7 @@ def _write(ob, runs, journal):
                         count += 1
             except BaseException:
                 if journal is not None and count:
-                    journal.runs.append((index, raw[:4 * count]))
+                    journal.runs.append((index, raw[:vertices.itemsize * count]))
                 raise
         else:
             group.add(vertices, value, "REPLACE")
@@ -493,7 +503,7 @@ class _Step:
         state = self.read()
         self.edit.check(state, self.undo)
         _check_selection(self.ob, self.selection)
-        self.ids = state["ids"][1:3]
+        self.ids = state["ids"][1:3]  # Object and mesh session IDs for ownership checks.
         if self.names:
             self.count = len(self.names) if self.undo else 0
             self.addresses = _pointers(self.ob)

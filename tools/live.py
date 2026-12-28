@@ -308,7 +308,8 @@ def column_checks():
             return super().__len__() + 1
 
     refused("identity", baton._columns, Short(rows), pack=pack)
-    # Cross multiple output blocks, including one split inside a row.
+    # Two 16,384-word staging buffers plus one vertex. Shorten the first
+    # row so a buffer boundary falls inside a later membership row.
     many = [Record(index=i, groups=rows[1].groups) for i in range(32769)]
     many[0].groups = many[0].groups[:1]
     for old, new in zip(baton._columns(many), baton._columns(many, pack=pack), strict=True):
