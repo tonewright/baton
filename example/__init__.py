@@ -12,7 +12,7 @@ def register():
 
 
 def unregister():
-    pass
+    baton.clear_receipts()
 
 
 def swap(mesh):

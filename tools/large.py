@@ -99,15 +99,15 @@ def partial_write(mesh, original, adapter=probe.adapter):
     write = baton._write
     calls = []
 
-    def interrupt(target, runs):
+    def interrupt(target, runs, journal):
         calls.append(1)
         if len(calls) == 2:
-            return write(target, runs)
+            return write(target, runs, journal)
         for group, values, ids in runs:
             if isinstance(values, bytes):
                 cut = len(ids) // 8 * 4
                 assert 0 < cut < len(ids) == len(values)
-                write(target, [(group, values[:cut], ids[:cut])])
+                write(target, [(group, values[:cut], ids[:cut])], journal)
                 first = memoryview(ids).cast("i")[0]
                 assert target.vertex_groups[group].weight(first) != original[first, group]
                 raise RuntimeError("interrupted inside packed replacements")

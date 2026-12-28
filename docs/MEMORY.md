@@ -70,11 +70,11 @@ instrumentation. Use [the timing profiles](PERFORMANCE.md) for repeated samples.
   BMesh. The first load delta measures process growth while making the copy.
   Later loads can reuse or release memory. A prior lifetime high-water mark
   can hide a smaller peak during the test, which the runner flags.
-- Rust now stores one previous optional weight per changed destination.
-  The x64 build uses 8 bytes per previous value versus a 24-byte duplicate
-  change. This saves 6.08 MiB of element storage for 398,190 changes in
-  the 200k fixture. Both readers use this representation, and both prepare
-  forward and inverse batches before mutation.
+- The measured build stored an 8-byte optional value per changed destination
+  alongside a 24-byte change. This saved 6.08 MiB relative to duplicating
+  all 398,190 changes in the 200k fixture. See the [batch comparison](PERFORMANCE.md#batch-measurements)
+  for the newer compact representation. Both readers prepare forward and
+  inverse batches before weight mutation.
 - The test compares sparse rows against an independent dense reference and
   fingerprints the UV, attribute and shape key data before and after the edit.
   For both readers on the 200k keyed mesh, a mask change on the final vertex

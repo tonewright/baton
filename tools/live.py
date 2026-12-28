@@ -3,6 +3,7 @@
 import os
 from array import array
 from pathlib import Path
+import runpy
 import statistics
 import sys
 import time
@@ -25,9 +26,9 @@ print("Probe", bpy.app.version_string, sys.version.split()[0], np.__version__)
 probe.register()
 
 
-def refused(code, fn, *args):
+def refused(code, fn, *args, **kwargs):
     try:
-        fn(*args)
+        fn(*args, **kwargs)
     except ValueError as exc:
         assert len(exc.args) == 2 and exc.args[0] == code and exc.args[1], exc
     else:
@@ -107,6 +108,9 @@ assert weights(ob) == before
 
 
 def malformed():
+    from types import SimpleNamespace
+    legacy = SimpleNamespace(EXCHANGE=1, CheckedEdit=native.CheckedEdit)
+    refused("version", baton.Adapter, legacy)
     with patch.object(baton.threading, "current_thread", return_value=object()):
         refused("thread", baton.capture, ob)
         refused("thread", probe.adapter.apply, ob, edit)
@@ -161,7 +165,16 @@ def packed_parity():
         assert any(isinstance(w, bytes) and len(w) > 4 for _, w, _ in packed)
         assert any(isinstance(w, float) for _, w, _ in packed)
         assert any(w is None for _, w, _ in packed)
+    initial = baton.capture(mesh)
+    plan.check_progress(initial, False, [])
+    refused("shape", plan.check_progress, initial, False, [(0, b"abc")])
+    refused("progress", plan.check_progress, initial, False, [(0, array("i", [-1]).tobytes())])
+    journal = [(g, raw) for g, _, raw in plan.packed(False)]
+    refused("progress", plan.check_progress, initial, False, journal + journal[:1])
     probe.adapter.apply(mesh, plan)
+    plan.check_progress(baton.capture(mesh), False, journal)
+    inverse = [(g, raw) for g, _, raw in plan.packed(True)]
+    plan.check_progress(initial, True, inverse)
 
 
 def stale():
@@ -309,26 +322,55 @@ def evaluated():
     native.inspect(evaluated)
     refused("evaluated", native.prepare, evaluated)
     refused("evaluated", native.prepare, baton.Adapter(native, low_memory=True).capture(mesh, evaluated=True))
+    plan = prepare(mesh)
+    guard = probe.adapter.guard(probe.adapter.capture(mesh))
+    target = fixture(rig)
+    target_plan = prepare(target)
     live = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
     refused("evaluated", baton.capture, live)
+    # A graph update may invalidate an evaluated object before it can be checked.
+    with patch.object(baton, "bpy") as api:
+        refused("evaluated", probe.adapter.preflight, live, plan)
+        refused("evaluated", probe.adapter.apply_many, [(target, target_plan)], guards=[(live, guard)])
+        api.context.view_layer.update.assert_not_called()
     assert weights(mesh) == before
     probe.swap(mesh)
     assert weights(mesh) == expected
     assert len(baton.capture(mesh)["positions"]) == 4
 
 
+def inverse(adapter):
+    mesh = fixture(rig)
+    plan = prepare(mesh)
+    with patch.object(baton, "_write") as writer:
+        adapter.preflight(mesh, plan)
+        refused("stale", adapter.revert, mesh, plan)
+        refused("edit_type", adapter.preflight, mesh, object())
+        refused("direction", adapter.preflight, mesh, plan, "undo")
+        writer.assert_not_called()
+    adapter.apply(mesh, plan)
+    adapter.preflight(mesh, plan, "revert")
+    mesh.vertex_groups["mask"].add([0], 0.5, "REPLACE")
+    refused("stale", adapter.revert, mesh, plan)
+    assert weights(mesh)[0]["mask"] == 0.5
+    mesh.vertex_groups["mask"].add([0], 0.125, "REPLACE")
+    adapter.revert(mesh, plan)
+    assert weights(mesh) == before
+
+
 def recovery(adapter):
+    inverse(adapter)
     write = baton._write
     for kind in ("exception", "silent", "lost_target"):
         mesh = fixture(rig)
         plan = prepare(mesh)
         calls = []
 
-        def partial(target, runs):
+        def partial(target, runs, journal):
             calls.append(1)
             if len(calls) > 1:
-                return write(target, runs)
-            write(target, runs[:3])
+                return write(target, runs, journal)
+            write(target, runs[:3], journal)
             assert weights(target) not in (before, expected)
             if kind == "lost_target":
                 target.data = target.data.copy()
@@ -380,15 +422,26 @@ capture_parity()
 evaluated()
 recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
+transactions = runpy.run_path(str(Path(__file__).with_name("transactions.py")))
+other = transactions["foreign"](home)
+for low in (False, True):
+    adapter = baton.Adapter(native, low_memory=low)
+    transactions["structure"](adapter, fixture, rig, weights, refused)
+    transactions["batch"](adapter, fixture, rig, weights, other)
+    transactions["grouped_batch"](adapter, fixture, rig, weights)
+    transactions["provision"](adapter, fixture, rig, weights)
+    transactions["selection"](adapter, fixture, rig, weights, refused)
 if "--memory" in sys.argv:
-    import runpy
     scripts = Path(__file__).parent
     large = runpy.run_path(str(scripts / "large.py"))
-    runpy.run_path(str(scripts / "memory.py"))["measure"](rig, large, sys.argv[-1])
+    memory = runpy.run_path(str(scripts / "memory.py"))
+    if sys.argv[-1].startswith("batch-"):
+        transactions["profile"](rig, large, memory["counters"], sys.argv[-1])
+    else:
+        memory["measure"](rig, large, sys.argv[-1])
 else:
     measure()
 if "--profile" in sys.argv:
-    import runpy
     runpy.run_path(str(Path(__file__).with_name("large.py")))["profile"](rig)
 print("Baton live checks passed")
 (home / "passed").touch()

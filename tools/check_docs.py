@@ -8,6 +8,7 @@ from urllib.parse import unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 FENCE = re.compile(r"^```(\w*)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 LINK = re.compile(r"\]\(([^)\s]+)\)")
+HTML_LINK = re.compile(r"""<(?:a|img)\b[^>]*?\b(?:href|src)=["']([^"']+)["']""", re.I)
 
 
 def headings(text):
@@ -24,7 +25,8 @@ def check_markdown(path):
             compile(code, str(path), "exec")
         elif language == "toml":
             tomllib.loads(code)
-    for link in LINK.findall(FENCE.sub("", text)):
+    prose = FENCE.sub("", text)
+    for link in LINK.findall(prose) + HTML_LINK.findall(prose):
         url = urlsplit(link)
         if url.scheme in {"https", "http", "mailto"}:
             continue

@@ -59,47 +59,61 @@ No weight pruning, normalization, storage limit or game rule is implied.
 
 ## Ownership and editing
 
-1. `baton.capture(mesh)` returns Python-owned columns and metadata. By default a
-   temporary BMesh supplies only deform memberships. Its vertex count and indices
-   must match. It is freed before capture returns. With `low_memory=True` the adapter
-   reads each vertex's groups directly. Both readers check vertex order and produce
-   the same sorted sparse rows. Use `Adapter(native, low_memory=True).capture` and
-   `.apply` on the same instance to avoid a BMesh throughout the transaction. This
-   choice is local to the reader and has no effect on snapshot identity or the wire
-   format. Topology comes from the requested mesh, including
-   bulk reads of Blender's edge and corner attributes when available. No Blender handle crosses
-   into native computation. Keep inputs stable until the synchronous copy finishes, including
-   against native writers that can run outside the GIL.
-2. `baton::python::copy` copies all columns with PyO3 `copy_to_slice` or `to_vec` and extracts
-   owned strings and values. Buffer exports end before returning. Move the owned snapshot
-   into `py.detach`, call `validate()?` and run the consumer operation. No zero-copy guarantee.
-3. `Edit::new(snapshot, changes)` consumes the original revision. Each `Change` addresses one
-   vertex/group pair once. `Some(f32)` replaces or inserts, `None` removes. Only mapped,
-   unlocked groups are writable. Invalid indices, duplicate edits and out-of-range values
-   fail before producing a plan. The edit retains the original, expected weights, forward
-   changes and the previous optional value for each change. Inverse batches use
-   the same destinations. Return `baton::python::CheckedEdit(edit)` to Python.
-4. `Adapter(native).apply(mesh, edit)` checks the module's edit type and prepares forward
-   and inverse batches. Each batch carries a group and immutable bytes of native i32
-   vertex IDs. The second field is None for removal or a scalar for a uniform replacement.
-   The optional `packed(undo)` method also permits immutable bytes of native f32 weights,
-   one per ID in the same order. `batches(undo)` retains the scalar form for compatibility.
-   A fresh capture must match every field exactly, including all
-   memberships, units, transforms, binding and ordered topology. Writes require editable,
-   single-user mesh data without overrides. Only addressed pairs change.
-5. The adapter reads the result back and checks the full expected snapshot. On an exception
-   or mismatch it checks the target again, allowing weight differences only, applies the
-   inverse and verifies the entire original snapshot. A lost target or failed recovery
-   reports `rollback_failed`. Stop and inspect the scene because partial changes may remain.
+### Capture and copy
 
-Errors carry `Error(code, detail)` in Rust and `ValueError(code, detail)` in Python.
-Handle `exc.args[0]` programmatically and show the detail. Examples include `dtype`,
-`layout`, `shape`, `mapping`, `protected`, `evaluated`, `stale`, `rolled_back` and
-`rollback_failed`. A stale edit needs fresh capture and review. A verified rollback
-restores memberships and weights, without promising original internal entry order.
+`adapter.capture(mesh)` returns Python-owned columns and metadata. The
+default reader uses a temporary BMesh for memberships only. It checks the
+vertex count and indices and frees the BMesh before returning. To avoid a
+BMesh throughout the transaction, use one `baton.Adapter(native, low_memory=True)`
+for capture and writes. Both readers sort memberships by group and read
+topology from the requested mesh.
 
-Equality covers the exchanged state at check time. Identical restored state is accepted.
-Drop plans across file loads, undo/redo and module reloads. No locks, transaction journal
-or isolation from reentrant handlers exist. The adapter does not track arbitrary modifier
-stacks, pose settings or other uncaptured dependencies. A product using those inputs must
-guard them separately. UI undo for a successful operator belongs to the host.
+Keep the buffers stable during `baton::python::copy`, including against
+native writers outside the GIL. PyO3 copies every column and extracts owned
+metadata. Buffer exports end before the call returns. Move the owned snapshot
+into `py.detach`, call `validate()?` and run the operation there.
+
+### Plan and apply
+
+`Edit::new(snapshot, changes)` consumes the original revision. Each
+`Change` addresses one vertex and group. `Some(f32)` inserts or replaces a
+weight. `None` removes the membership. Only mapped, unlocked groups are
+writable. Invalid indices, duplicate destinations and out-of-range values
+fail during planning. For new groups use an [explicit plan](TRANSACTIONS.md#group-creation).
+
+The edit retains the snapshot and one 16-byte record per destination with
+both optional weights. Checks merge these records with the original rows
+while comparing observed memberships. Inverse batches use the same
+destinations. Return `baton::python::CheckedEdit(edit)` to Python.
+
+`adapter.apply(mesh, edit)` checks the native edit type and prepares both
+directions before writing. Each batch contains a group index, replacement
+and immutable bytes of native i32 vertex IDs.
+
+| Replacement | Meaning |
+| --- | --- |
+| `None` | Remove the listed memberships. |
+| Scalar f32 | Assign the same value to every listed vertex. |
+| Immutable bytes of native f32 values | Assign one value per vertex in order. Only `packed(undo)` uses this form. |
+
+`batches(undo)` retains the scalar form. Both encodings represent the same
+changes. A fresh capture must match every field, including memberships,
+units, transforms, binding and ordered topology. Writes require editable,
+single-user mesh data without overrides.
+
+### Verify and recover
+
+Baton reads back the result and compares it with the expected snapshot.
+On failure it checks which writes completed before attempting recovery.
+A verified rollback restores memberships and weights. Blender may store
+the entries in a different internal order.
+
+`adapter.revert(mesh, edit)` requires the exact expected result of Apply.
+For weight edits, an identical restored state passes. Removing added groups
+also requires [proof of ownership](TRANSACTIONS.md#reversible-additions).
+Discard plans on file load, undo, redo or module reload.
+
+Rust reports `Error(code, detail)`. Python callers can inspect `exc.args[0]`
+on a Baton `ValueError`. See [diagnostics](INTEGRATION.md#handle-failures)
+and [batch recovery](TRANSACTIONS.md#failure-and-recovery). Your extension
+provides Blender undo and checks any dependencies outside this contract.

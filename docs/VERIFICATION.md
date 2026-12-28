@@ -1,95 +1,72 @@
 # Verification and limits
 
-## What the checks cover
+The [packaged probe](INTEGRATION.md#run-the-probe) passed on Windows x64 with
+both the BMesh and direct membership readers. All fixtures are synthetic.
 
-The [packaged probe](INTEGRATION.md#run-the-probe) passed on Windows x64
-in Blender 4.5.9 LTS and 5.1.2. The same ZIP was installed into a fresh
-profile for each run. These checks use synthetic data.
+| Blender | Python | NumPy |
+| --- | --- | --- |
+| 4.5.9 LTS | 3.11.11 | 1.26.4 |
+| 5.1.2 | 3.13.9 | 2.3.4 |
+
+The [runner](../tools/check.py) installs the same ZIP in a fresh profile for
+each Blender version. It creates separate resource, config, script, extension
+and data directories before startup. The probe checks the profile paths,
+module origins, background mode and offline state. It uses factory settings
+with automatic script execution disabled.
+
+## Automated checks
 
 | Check | Coverage |
 | --- | --- |
 | [Rust example](../examples/checked_edit.rs) | Reordered groups, forward and inverse values, stale replay |
-| [Contract](../tests/contract.rs) and [recovery](../tests/recovery.rs) | Invalid geometry, sparse merge, protected groups and rollback of interrupted batches |
-| [Package](../tools/test_package.py) | ZIP contents, native DLL match, license texts, ABI tag, wheel metadata and RECORD hashes |
-| [Live Blender](../tools/live.py) | Ownership, refusals, both membership readers, checked write and recovery |
-| [Varied weights](PERFORMANCE.md) | 50k and 100k vertices, packed writes, independent readback after interruption |
-| [Memory](MEMORY.md) | Layered meshes up to 200k vertices, shape keys and process memory |
+| [Contract](../tests/contract.rs) | Geometry, corner indices, world coordinates, malformed inputs and protected groups |
+| [Recovery](../tests/recovery.rs) | 729 sparse weight transitions against a dense reference, interrupted batches in both directions, malformed rows and write journals |
+| [Package](../tools/test_package.py) | ZIP contents, native DLL match, licenses, ABI tag, wheel metadata and RECORD hashes |
+| [Live Blender](../tools/live.py) | Original and evaluated meshes, buffer ownership, packed and scalar batches, preflight, readback and rollback |
+| [Transactions](../tools/transactions.py) | Three targets, source guards, selection, nested writes, group ownership and conflicts during recovery |
 
-The package and live checks through 100k vertices were repeated after adding
-dependency notices. The memory and [two-module](../example/COEXISTENCE.md)
-results come from earlier runs.
+[CI](../.github/workflows/check.yml) runs the Rust, documentation and package
+checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
 
-## Initial timing baseline
+## What the Blender tests verify
 
-These figures precede the BMesh reader and packed writes. See the
-[larger mesh profiles](PERFORMANCE.md) for subsequent measurements.
+- **Capture.** The probe compares topology and membership columns from both
+  readers. It checks transformed coordinates, units, parent order, group
+  mapping, absent weights, explicit zeros and empty columns. Changing the
+  Python buffers after preparation leaves the Rust edit intact.
+- **Invalid inputs.** Tests cover incompatible modules, mismatched shapes,
+  float widths, byte order, noncontiguous storage, invalid indices, NaN and
+  infinity. The thread check uses a mocked identity to avoid calling Blender
+  from a worker.
+- **Stale plans.** Changes to identities, topology at the same vertex count,
+  positions, transforms, units, weights, group order, locks, armature binding
+  and rest bones invalidate a plan. The probe also tests Edit Mode, shared
+  data, missing or multiple armatures, deleted targets and evaluated meshes.
+- **Recovery.** Tests interrupt forward and inverse writes on each target,
+  simulate a silent short write, change a source mid-batch and alter an
+  earlier target during final verification or recovery. A stale last target
+  must prevent all writes. A replacement object must receive no inverse.
+  If a selection change interrupts Revert after group removal, recovery
+  restores the groups and weights and leaves the selection alone. An
+  independent lock change blocks that restoration.
+- **Group creation.** Tests cover collisions, interrupted appends, existing
+  locks and active group selection. Real dependency graph handlers observe,
+  rename or replace groups. The separate Create Groups action must never
+  remove an addition, even on failure.
 
-Windows x64, 2026-12-26. [Reproduction commands](INTEGRATION.md#run-the-probe).
-Cargo 1.95.0 and PyO3 0.30.1. The Windows CPython 3.11 stable ABI wheel
-in the same development ZIP ran on both installations.
+## Measurements
 
-| Blender | Python | NumPy | Capture ms | Copy and validate ms | Test transfer ms | Checked apply ms |
-| --- | --- | --- | ---: | ---: | ---: | ---: |
-| 4.5.9 LTS | 3.11.11 | 1.26.4 | 16.916 | 0.117 | 0.434 | 37.319 |
-| 5.1.2 | 3.13.9 | 2.3.4 | 16.348 | 0.108 | 0.403 | 35.619 |
-
-One local release run, one warm-up and five timed samples per version. Each cell is
-the median for that stage. [The fixture](../tools/live.py) has 2,500 disconnected
-quads, 10,000 vertices, 5,000 loop triangles, 20,002 memberships, four groups and
-three bones. The timer excludes startup, installation, fixture creation and the
-separate allocation probe. No pass criterion uses elapsed time.
-
-- Capture includes view-layer update, tessellation, bulk reads and the Python
-  traversal of variable-length memberships. Conversion includes all metadata and
-  array copies into Rust, entry into detached work and initial validation.
-- Transfer measures the probe swap, edit validation and construction of expected
-  weights and inverse edits. It exercises no projection or matching.
-- Apply includes batching in both directions, packing indices, preflight recapture,
-  group mutation and full readback. A few repeated weights batch well. Distinct
-  values can require a separate RNA call per membership.
-- Each capture produces eight numeric buffers totaling 510,024 logical bytes.
-  Each native read copies them into eight owned vectors. A successful cycle reads
-  three snapshots including the initial input. The Python capture's traced peak
-  in a separate sample was 581,831 bytes on 4.5 and 581,775 on 5.1. These are
-  `tracemalloc` observations, excluding untraced native allocations. Rust also
-  allocates metadata, validation maps, the expected sparse result, forward and
-  inverse changes and batch storage. Total process peak was not measured.
-
-## Initial test coverage
-
-- Rust core and workspace runs passed two unit tests, five contract tests and
-  [a dense reference check](../tests/recovery.rs) of 729 transitions including
-  rollback after each batch prefix. Formatting and Clippy with warnings denied passed.
-- [The runner](../tools/check.py) created user resources, config, scripts, extensions
-  and data files directories before each install. It used factory startup, offline
-  mode and disabled auto-execution. The test checked profile paths, native and
-  script origins, background mode and offline state. No user scenes were opened.
-- Both packaged runs checked transformed coordinates and units, loop-to-vertex
-  resolution against Blender's triangles, parent indices, reordered groups,
-  non-deforming and unrelated memberships, explicit zeros, absent weights, empty
-  columns, a swap and its inverse. Overwriting Python inputs after preparation
-  left the owned edit intact.
-- Refusals included incompatible versions and edit types, wrong field shape,
-  float width, endianness, noncontiguous storage, invalid indices, mapping and
-  parent identity cases, NaN and infinity. The main-thread guard was tested with
-  a mocked thread identity, without accessing Blender from a worker.
-- Live stale checks covered replacement objects, mesh data, same-size topology
-  changes, positions, units, transforms, weights, group locks, order and rename,
-  armature reassignment, rest geometry, deform flags, modifier settings, shared
-  meshes, missing and multiple armatures, deletion and mesh and rig Edit Mode.
-  Same-size and subdivided evaluated captures were read-only. Original geometry
-  remained independently editable with subdivision present.
-- The test interrupted actual group writes after three batches with an exception
-  and with a silent short write. Both restored the original memberships. Replacing
-  the target after three batches caused `rollback_failed` and no inverse write to
-  the replacement. See [the contract](CONTRACT.md#ownership-and-editing).
+- [Coordinated edits](PERFORMANCE.md#batch-measurements) cover one guarded
+  source and three targets, including interrupted Apply and recovery.
+- Earlier [single-mesh timings](PERFORMANCE.md#single-mesh-measurements)
+  cover 50,000 and 100,000 vertices. The [memory study](MEMORY.md) compares
+  both readers on meshes up to 200,000 vertices with UV maps, attributes
+  and shape keys. These runs predate compact edits.
 
 ## Before production adoption
 
-Exercise two-input invalidation in the host, decide its group creation and skinning
-policy and integrate successful edits with interactive undo. Test handler reentrancy,
-file reload and real asset sizes before interactive use. No write
-correspondence for evaluated meshes is implemented. No UI, production assets,
-cross-platform builds or different-revision consumer coexistence were tested here.
-The separate [coexistence note](../example/COEXISTENCE.md) covers two same-revision
-builds. See the [release checklist](../RELEASING.md) for distribution checks.
+Test your extension's undo boundary, file reloads, handlers, additional
+input checks and representative workloads. Evaluated meshes remain read-only.
+The probe does not cover interactive use, production assets or other platforms.
+The [coexistence tests](../example/COEXISTENCE.md) use the same Baton revision
+in both modules. See the [release checklist](../RELEASING.md) before distribution.

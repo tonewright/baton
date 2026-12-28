@@ -174,7 +174,7 @@ fn pack(edit: &Edit, undo: bool) -> Vec<(usize, Values, Vec<i32>)> {
 }
 
 /// Register on the product module so the adapter can check the local type.
-#[pyclass(frozen)]
+#[pyclass(frozen, weakref)]
 pub struct CheckedEdit(
     /// Owned plan returned to the adapter by the consumer's operation.
     pub Edit,
@@ -183,16 +183,87 @@ pub struct CheckedEdit(
 /// Expose the private edit type and exchange version on this consumer's module.
 pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("EXCHANGE", CONTRACT)?;
+    module.add("GROUP_PLANS", 1)?;
+    module.add("COORDINATED_EDITS", 1)?;
+    module.add_class::<ReadGuard>()?;
+    module.add_function(wrap_pyfunction!(read_guard, module)?)?;
     module.add_class::<CheckedEdit>()
+}
+
+#[pyclass(frozen)]
+struct ReadGuard(Snapshot);
+
+fn validated_copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
+    let snapshot = copy(data)?;
+    snapshot.validate().map_err(diagnostic)?;
+    Ok(snapshot)
+}
+
+#[pyfunction]
+fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
+    let s = validated_copy(data)?;
+    if s.evaluated {
+        return Err(diagnostic(Error(
+            "evaluated",
+            "guard the original source".into(),
+        )));
+    }
+    Ok(ReadGuard(s))
+}
+
+#[pymethods]
+impl ReadGuard {
+    fn check(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
+        if self.0 != validated_copy(data)? {
+            return Err(diagnostic(Error(
+                "stale",
+                "source changed, repeat review".into(),
+            )));
+        }
+        Ok(())
+    }
 }
 
 #[pymethods]
 impl CheckedEdit {
+    fn check_progress(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+    ) -> PyResult<()> {
+        if runs.iter().any(|(_, ids)| ids.as_bytes().len() % 4 != 0) {
+            return Err(diagnostic(Error(
+                "shape",
+                "expected packed i32 vertices".into(),
+            )));
+        }
+        // Consume immutable bytes while attached. No expanded per-vertex journal.
+        let written = runs.iter().flat_map(|(group, ids)| {
+            ids.as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(move |&word| (*group, i32::from_ne_bytes(word)))
+        });
+        self.0
+            .check_progress_iter(&validated_copy(data)?, undo, written)
+            .map_err(diagnostic)
+    }
+
+    fn additions(&self) -> Vec<String> {
+        self.0.additions().iter().map(|g| g.name.clone()).collect()
+    }
+
+    fn check_prefix(&self, data: &Bound<'_, PyAny>, appended: usize) -> PyResult<()> {
+        self.0
+            .check_prefix(&validated_copy(data)?, appended)
+            .map_err(diagnostic)
+    }
+
     fn check_target(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let current = copy(data)?;
-        current
-            .validate()
-            .and_then(|_| self.0.check_target(&current))
+        self.0
+            .check_target(&validated_copy(data)?)
             .map_err(diagnostic)
     }
 

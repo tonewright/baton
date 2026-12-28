@@ -40,7 +40,7 @@ the bridge and archive on Windows. The live Blender checks run separately.
 | Change | Evidence to include |
 | --- | --- |
 | Snapshot fields or conversions | [Contract tests](tests/contract.rs) for valid, malformed and stale inputs, plus updated [exchange documentation](docs/CONTRACT.md) |
-| Write or recovery behavior | [Prefix recovery tests](tests/recovery.rs) and [live interrupted writes](tools/live.py) with both readers |
+| Write or recovery behavior | [Prefix recovery tests](tests/recovery.rs) and [live writes](tools/live.py) and [multi-mesh recovery](tools/transactions.py) with both readers |
 | Adapter or native packaging | ZIP checks and fresh-profile runs on both Blender versions |
 | Performance | A reproducible workload and the affected stage before and after, using the [profile commands](docs/INTEGRATION.md#reproduce-the-profiles) |
 

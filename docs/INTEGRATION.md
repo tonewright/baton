@@ -99,12 +99,15 @@ entry at build time. Keep these versions independent.
 | Version | What it selects |
 | --- | --- |
 | `cp311-abi3-win_amd64` | CPython stable ABI floor and platform for the probe wheel |
-| `CONTRACT` / `EXCHANGE` | Snapshot and edit representation checked by the adapter |
+| `CONTRACT` / `EXCHANGE` | Snapshot layout |
+| [Capability versions](TRANSACTIONS.md#compatibility) | Available adapter and native operations |
 | `native.API` | Your product's functions and return values, checked by your extension |
 | Consumer crate version | Probe wheel version |
 | Blender manifest version | Installable extension version |
 
-Check your API at registration. Create `baton.Adapter(native)` or
+Check your API at registration. Call `baton.clear_receipts()` in
+`unregister()` to remove the group ownership handler.
+Create `baton.Adapter(native)` or
 `baton.Adapter(native, low_memory=True)` once and use that instance for both
 `capture(mesh)` and `apply(mesh, edit)` on the main thread. Use the original
 mesh object in Object Mode. `capture(mesh, evaluated=True)` is for inspection.
@@ -117,28 +120,35 @@ the detail. Let unexpected Python exceptions propagate to your error handler.
 
 | Code | Suggested response |
 | --- | --- |
-| `version`, `contract`, `edit_type` | Check the adapter, wheel and module identity. Restart Blender after replacing a DLL. |
+| `version`, `contract`, `edit_type`, `guard_type` | Check the adapter, wheel and module identity. Restart Blender after replacing a DLL. |
 | `dtype`, `shape`, `layout` | Fix the producer against the [numeric columns](CONTRACT.md#numeric-columns). |
 | `mode`, `binding`, `readonly`, `protected` | Fix object state or revise the edit's destinations before trying again. |
 | `stale` | Discard the plan, recapture inputs and repeat review. |
-| `rolled_back` | Report the failed write. Baton verified the original exchanged state. |
+| `alias` | Use each object and mesh data block only once across targets and sources. |
+| `ownership` | Offer [separate group creation](TRANSACTIONS.md#creating-groups-with-other-add-ons) and a fresh review. |
+| `group_plan` | Supply at least one approved group and no weight changes for Create Groups. |
+| `creation_failed` | Inspect group additions before continuing. Partial additions may remain. |
+| `rolled_back` | Report the failed write. Baton verified the state at entry to the operation. |
 | `rollback_failed` | Stop further writes. Preserve the error and inspect the scene for partial changes. |
 
-The plan guards **one target**. If the operation reads a second mesh, retain
-its revision and recheck it before committing the target. Guard any other
+A `baton.BatchError` also carries a [per-target report](TRANSACTIONS.md#failure-and-recovery).
+Use [coordinated edits](TRANSACTIONS.md#edit-several-meshes) for multiple
+targets, source guards or selection checks. Guard any other
 inputs the [contract](CONTRACT.md) omits. Discard outstanding plans across
 file loads, module reloads and undo or redo. Your operator must provide undo
 for successful writes. Test handlers that could change the scene during a call.
 
 ## Reproduce the profiles
 
-Run the two modes separately after building the probe. Neither sets a timing threshold.
+Run the modes separately after building the probe. None sets a timing threshold.
 
 ```powershell
 python tools/check.py --profile $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
+python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
 
 `--profile` adds [50k and 100k varied skins](PERFORMANCE.md).
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.
+`--batch-profile` measures [three targets and one guarded source](PERFORMANCE.md#batch-measurements) per reader.

@@ -1,5 +1,18 @@
 # Changelog
 
+## 0.2.0 — 2026-12-28
+
+Exchange 1 is unchanged. [Upgrade the adapter and wheel together](docs/TRANSACTIONS.md#compatibility).
+
+- Added preflight and checked Revert for weight edits.
+- Added multi-mesh Apply and Revert with source guards, optional vertex
+  selection checks and per-target recovery reports.
+- Added reversible group plans and a separate Create Groups action for
+  sessions with other add-ons' dependency graph handlers. The separate
+  action leaves groups in place and requires a fresh review.
+- Reduced edit storage and the number of full captures per batch.
+  See [measurements](docs/PERFORMANCE.md#batch-measurements).
+
 ## 0.1.0 — 2026-12-26
 
 First source release for Blender extension authors.

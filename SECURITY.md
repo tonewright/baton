@@ -18,5 +18,6 @@ preferences and keep tests repeatable. They provide no OS sandbox.
 
 The [exchange contract](docs/CONTRACT.md) assumes cooperating in-process
 callers and stable buffers during copying. Validation covers the documented
-snapshot fields. Keep other dependencies under host control. If Baton
-reports `rollback_failed`, stop writing and inspect the scene before saving.
+snapshot fields. Keep other dependencies under host control. If Baton reports
+`rollback_failed` or `creation_failed`, stop writing and inspect the scene
+before saving. See [recovery reports](docs/TRANSACTIONS.md#failure-and-recovery).
