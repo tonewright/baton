@@ -45,8 +45,8 @@ pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 [Register Baton](docs/INTEGRATION.md#embed-baton) in your module and bundle its wheel and
 [baton.py](python/baton.py) in one extension ZIP. Pin the crate and adapter to the same commit.
-[v0.1.0](https://github.com/tonewright/baton/releases/tag/v0.1.0) supports single-mesh Apply.
-For Revert and coordinated edits, check the [required capabilities](docs/TRANSACTIONS.md#compatibility).
+Upgrading from v0.1.0? Rebuild your wheel and replace the adapter together.
+[Baton 0.2.0](docs/TRANSACTIONS.md#compatibility) adds Revert and coordinated edits while keeping exchange 1.
 
 <details>
 <summary><strong>Try it in Rust</strong> · Edit one weight without Blender or Python</summary>
