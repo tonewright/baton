@@ -22,9 +22,12 @@ and the default capture dictionary are unchanged. Existing `Edit::new`,
 | Owned read guards and coordinated edits | `baton.COORDINATED_EDITS` and `native.COORDINATED_EDITS` |
 | Optional original vertex selection | `baton.VERTEX_SELECTION` |
 
-Rebuild the wheel when upgrading from v0.1.0. The adapter rejects a wheel
-missing `GROUP_PLANS` or `COORDINATED_EDITS` with `version`. Restart Blender
-after replacing native code. Check your own module's API separately.
+To enable both performance improvements, rebuild the wheel, replace the
+adapter and restart Blender. Use `adapter.capture(mesh)` for native packing.
+The module-level `baton.capture(mesh)` still uses Python. A v0.2.0 wheel
+uses the Python reader and per-vertex replacements for distinct weights.
+The adapter rejects older wheels missing `GROUP_PLANS` or `COORDINATED_EDITS`
+with `version`. Check your own module's API separately.
 
 Call `baton.clear_receipts()` in your extension's `unregister()` to remove
 the handler that tracks group ownership. Discard edits and guards on file
@@ -185,7 +188,9 @@ Off-thread calls (`thread`) and nested writes (`nested`) raise plain
 
 For Apply and Revert, recovery starts with the interrupted target. Baton
 compares its state with the original snapshot and the journal of completed
-writes. If a Blender call stopped partway through and the journal cannot
+writes. For a [partially written block](CONTRACT.md#writing-distinct-values),
+Rust computes the expected intermediate weights from the reviewed plan.
+If a Blender call stopped partway through and the journal cannot
 explain the result, Baton leaves that target alone. It then works backwards
 through completed targets, checking each before restoring it.
 

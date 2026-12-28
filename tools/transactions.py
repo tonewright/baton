@@ -433,6 +433,34 @@ def profile(rig, large, counters, case):
           "MiB ready/previous peak/apply peak/end peak/peak WS",
           [round(v/2**20,1) for v in mib], flush=True)
 
+    if case == "batch-bmesh":
+        # Keep the extra timing runs outside the process peak measurements.
+        compare_writers(adapter, targets, guards)
+        for mesh, original in inputs:
+            large["verify"](adapter.capture(mesh), original)
+
+
+def compare_writers(adapter, targets, guards):
+    """Time the same reviewed targets and guards, alternating writer order."""
+    from statistics import median
+    from time import perf_counter, thread_time
+
+    block = baton._write_block
+    runs = {"scalar": [], "batched": []}
+    for i in range(5):
+        for name in reversed(runs) if i % 2 else runs:
+            writer = block if name == "batched" else lambda *_: False
+            with patch.object(baton, "_write_block", writer):
+                start, cpu = perf_counter(), thread_time()
+                adapter.apply_many(targets, guards=guards)
+                applied, apply_cpu = perf_counter(), thread_time()
+                adapter.revert_many(targets, guards=guards)
+                end, end_cpu = perf_counter(), thread_time()
+            runs[name].append((applied - start, end - applied, apply_cpu - cpu, end_cpu - apply_cpu))
+    for name, samples in runs.items():
+        print("Paired", name, "median ms (apply, revert, apply CPU, revert CPU)",
+              [round(1000 * median(column), 1) for column in zip(*samples)], flush=True)
+
 
 def provision(adapter, fixture, rig, weights):
     """Use a separate append-only action when handlers prevent ownership."""

@@ -45,8 +45,18 @@ def _indices(mesh, name, domain, kind, rows, field, width):
     return _read(rows, field, width)
 
 
-def _columns(vertices, layer=None):
+def _columns(vertices, layer=None, pack=None):
     offsets, members, weights = array("i", [0]), array("i"), array("f")
+    if pack is None:
+        pack = _python_columns
+    pack(vertices, layer, offsets, members, weights)
+    if not members:
+        # Empty array.array can export an unaligned sentinel address on CPython 3.11.
+        return offsets, np.empty(0, np.intc), np.empty(0, np.float32)
+    return offsets, members, weights
+
+
+def _python_columns(vertices, layer, offsets, members, weights):
     member, weight, end = members.append, weights.append, offsets.append
     for index, vertex in enumerate(vertices):
         if vertex.index != index:
@@ -60,15 +70,11 @@ def _columns(vertices, layer=None):
             member(group)
             weight(value)
         end(len(members))
-    if not members:
-        # Empty array.array can export an unaligned sentinel address on CPython 3.11.
-        return offsets, np.empty(0, np.intc), np.empty(0, np.float32)
-    return offsets, members, weights
 
 
-def _memberships(mesh, low_memory):
+def _memberships(mesh, low_memory, pack):
     if low_memory:
-        return _columns(mesh.vertices)
+        return _columns(mesh.vertices, pack=pack)
     # BMDeformVert.items reads each variable-length row in C. Never write the
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
@@ -80,7 +86,7 @@ def _memberships(mesh, low_memory):
         if layer is None:
             return (np.zeros(len(mesh.vertices) + 1, np.intc),
                     np.empty(0, np.intc), np.empty(0, np.float32))
-        return _columns(bm.verts, layer)
+        return _columns(bm.verts, layer, pack)
     finally:
         bm.free()
 
@@ -96,7 +102,7 @@ def _original(ob, kind, *, check_layer=True):
         raise ValueError("identity", f"include {ob.name} in the active view layer")
 
 
-def _capture(ob, evaluated, writing, low_memory, refresh):
+def _capture(ob, evaluated, writing, low_memory, refresh, pack):
     # Never carry a caller's evaluated RNA handle across a depsgraph update.
     if refresh:
         _original(ob, "MESH", check_layer=False)
@@ -142,7 +148,7 @@ def _capture(ob, evaluated, writing, low_memory, refresh):
     if len(mesh.polygons):
         mesh.polygons.foreach_get("loop_start", faces[:-1])
     faces[-1] = len(mesh.loops)
-    offsets, members, weights = _memberships(mesh, low_memory)
+    offsets, members, weights = _memberships(mesh, low_memory, pack)
     return dict(contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated, metres_per_unit=scale,
                 mesh_world=_matrix(source.matrix_world), rig_world=_matrix(rig.matrix_world),
                 bones=bones, groups=groups,
@@ -154,16 +160,93 @@ def _capture(ob, evaluated, writing, low_memory, refresh):
                 offsets=offsets, members=members, weights=weights)
 
 
-def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True):
+def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True, _pack=None):
     """Read original base geometry or inspect a modifier result with no write correspondence."""
     _main()
     try:
-        return _capture(ob, evaluated, _writing, low_memory, _refresh)
+        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack)
     except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
         raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
 
 
 _BUSY = '_baton_active_transaction'
+
+
+# A single interrupted block can contain two adjacent stages of a weight.
+# Keep the normal journal compact. Copy partial vertex lists only on failure.
+class _Journal:
+    def __init__(self, edit):
+        self.runs = []
+        self.partial = None
+        # Older wheels can only verify completed replacements.
+        self.can_split = callable(getattr(edit, "_check_partial", None))
+
+    def check(self, edit, state, undo):
+        if self.partial is None:
+            edit.check_progress(state, undo, self.runs)
+        else:
+            edit._check_partial(state, undo, self.runs, *self.partial)
+
+    def interrupt(self, group, stage, ids, count):
+        done = bytes(ids[:count])
+        if stage == 0:
+            if count:
+                self.partial = group, done, b""
+        elif stage == 1:
+            self.partial = group, bytes(ids[count:]), done
+        else:
+            self.runs.append((group, done))
+            self.partial = group, b"", bytes(ids[count:])
+
+
+_BLOCK = 8192
+
+
+def _write_block(add, group, vertices, weights, journal):
+    # The first two terms contain nine fractional bits each. Adding the
+    # remaining f32 bits last reconstructs the exact destination. Never
+    # normalize, round the final weight or change membership by subtraction.
+    w = np.frombuffer(weights, np.float32)
+    ids = np.frombuffer(vertices, np.intc)
+    bits = w.view(np.uint32)
+    if np.any((bits > 0) & (bits < 0x00800000)):
+        return False  # Avoid subnormal arithmetic on hosts that flush to zero.
+    base = np.floor(w * 512.0) / 512.0
+    middle = np.floor(w * 262_144.0) / 262_144.0
+    tail = w - middle
+    tail_order = None
+    if tail.any():
+        tail_order = tail.argsort(kind="stable")
+        tail = tail[tail_order]
+        # Too many distinct remainders would make extra calls unprofitable.
+        if np.count_nonzero(tail[1:] != tail[:-1]) > len(w) // 4:
+            return False
+
+    stage, active, start = 0, vertices, 0
+    try:
+        # The base is already in runs from the packed weight sort.
+        for i, part in enumerate((base, middle - base, tail)):
+            if i and not part.any():
+                continue
+            if i == 0:
+                rows = vertices
+            elif i == 1:
+                order = part.argsort(kind="stable")
+                part, rows = part[order], memoryview(ids[order])
+            else:
+                rows = memoryview(ids[tail_order])
+            stage, active, start = i, rows, 0
+            values = memoryview(part)
+            ends = (np.flatnonzero(part[1:] != part[:-1]) + 1).tolist()
+            ends.append(len(part))
+            for end in ends:
+                if not i or values[start]:
+                    add(active[start:end], values[start], "ADD" if i else "REPLACE")
+                start = end
+    except BaseException:
+        journal.interrupt(group, stage, active, start)
+        raise
+    return True
 
 
 def _write(ob, runs, journal):
@@ -178,17 +261,27 @@ def _write(ob, runs, journal):
             add = group.add
             count = 0
             try:
-                for vertex, weight in zip(vertices, memoryview(value).cast("f"), strict=True):
-                    add((vertex,), weight, "REPLACE")
-                    count += 1
+                weights = memoryview(value).cast("f")
+                if len(weights) != len(vertices):
+                    raise ValueError("shape", "expected one packed weight per vertex")
+                for start in range(0, len(vertices), _BLOCK):
+                    ids = vertices[start:start + _BLOCK]
+                    values = weights[start:start + _BLOCK]
+                    if (len(ids) >= _BLOCK // 2 and journal is not None and journal.can_split
+                            and _write_block(add, index, ids, values, journal)):
+                        count += len(ids)
+                        continue
+                    for vertex, weight in zip(ids, values, strict=True):
+                        add((vertex,), weight, "REPLACE")
+                        count += 1
             except BaseException:
                 if journal is not None and count:
-                    journal.append((index, raw[:4 * count]))
+                    journal.runs.append((index, raw[:4 * count]))
                 raise
         else:
             group.add(vertices, value, "REPLACE")
         if journal is not None:
-            journal.append((index, raw))
+            journal.runs.append((index, raw))
 
 
 class Selection(NamedTuple):
@@ -236,12 +329,17 @@ class Adapter:
         self._native = native
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
+        self._pack = getattr(native, "_deform_columns", None)
+
+    def _read(self, ob, *, evaluated=False, writing=False, refresh=False):
+        return capture(ob, evaluated=evaluated, low_memory=self._low_memory,
+                       _writing=writing, _refresh=refresh, _pack=self._pack)
 
     def capture(self, ob, *, evaluated=False, selection=False):
         """Use the same membership reader as preflight, readback and rollback."""
         if selection and evaluated:
             raise ValueError("evaluated", "capture selection on the original mesh")
-        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory)
+        data = self._read(ob, evaluated=evaluated, refresh=True)
         if selection:
             data["selection"] = _selection(ob)
         return data
@@ -372,7 +470,7 @@ class _Step:
         self.create_only = direction == "create_groups"
         self.selection = selection
         self.ob, self.edit = ob, edit
-        self.low = adapter._low_memory
+        self.adapter = adapter
         self.names = edit.additions()
         batches = getattr(edit, "packed", edit.batches)
         if self.create_only:
@@ -380,11 +478,11 @@ class _Step:
                 raise ValueError("group_plan", "approve only missing groups with no weight changes")
         elif not dry:
             self.forward, self.inverse = batches(self.undo), batches(not self.undo)
-        self.written = []
+        self.written = _Journal(edit)
         self.phase = "groups" if self.names and not self.undo else "weights"
 
     def read(self):
-        return capture(self.ob, low_memory=self.low, _writing=True, _refresh=False)
+        return self.adapter._read(self.ob, writing=True)
 
     def begin(self):
         state = self.read()
@@ -485,11 +583,11 @@ class _Step:
             if self.phase == "groups":
                 self.edit.check_prefix(state, self.count)
             else:
-                self.edit.check_progress(state, self.undo, self.written)
+                self.written.check(self.edit, state, self.undo)
         if self.phase == "groups" and self.undo:
             # Recreate the removed suffix before restoring its memberships.
             self.resize(True)
-        elif not completed and not self.written:
+        elif not completed and not self.written.runs and self.written.partial is None:
             # The journal check proved the weights are still at entry.
             if self.names and not self.undo and self.count:
                 self.resize(False)
@@ -600,7 +698,7 @@ def _transaction(adapter, items, guards, direction, dry):
     def sources():
         nonlocal guard_index
         for guard_index, (ob, guard, selection) in enumerate(dependencies):
-            guard.check(capture(ob, low_memory=adapter._low_memory, _refresh=False))
+            guard.check(adapter._read(ob))
             _check_selection(ob, selection)
         guard_index = None
 
@@ -649,7 +747,7 @@ def _transaction(adapter, items, guards, direction, dry):
             step.verify(not step.undo, initial=True, reviewed=True)
             completed += 1
             # A completed item only needs its inverse and endpoint checks.
-            step.written.clear()
+            step.written = None
             step.forward = None
             statuses[index] = "created" if step.create_only else "restored" if step.undo else "applied"
         # The last readback already belongs to the final graph revision.

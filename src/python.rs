@@ -185,6 +185,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("EXCHANGE", CONTRACT)?;
     module.add("GROUP_PLANS", 1)?;
     module.add("COORDINATED_EDITS", 1)?;
+    module.add_function(wrap_pyfunction!(_deform_columns, module)?)?;
     module.add_class::<ReadGuard>()?;
     module.add_function(wrap_pyfunction!(read_guard, module)?)?;
     module.add_class::<CheckedEdit>()
@@ -232,22 +233,47 @@ impl CheckedEdit {
         undo: bool,
         runs: Vec<(usize, Bound<'_, PyBytes>)>,
     ) -> PyResult<()> {
-        if runs.iter().any(|(_, ids)| ids.as_bytes().len() % 4 != 0) {
+        self._check_partial(data, undo, runs, 0, &[], &[])
+    }
+
+    fn _check_partial(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+        group: usize,
+        base: &[u8],
+        middle: &[u8],
+    ) -> PyResult<()> {
+        if runs
+            .iter()
+            .map(|(_, ids)| ids.as_bytes())
+            .chain([base, middle])
+            .any(|ids| ids.len() % 4 != 0)
+        {
             return Err(diagnostic(Error(
                 "shape",
                 "expected packed i32 vertices".into(),
             )));
         }
         // Consume immutable bytes while attached. No expanded per-vertex journal.
-        let written = runs.iter().flat_map(|(group, ids)| {
-            ids.as_bytes()
-                .as_chunks::<4>()
+        fn vertices(group: usize, ids: &[u8]) -> impl Iterator<Item = (usize, i32)> + '_ {
+            ids.as_chunks::<4>()
                 .0
                 .iter()
-                .map(move |&word| (*group, i32::from_ne_bytes(word)))
-        });
+                .map(move |&word| (group, i32::from_ne_bytes(word)))
+        }
+        let written = runs
+            .iter()
+            .flat_map(|(group, ids)| vertices(*group, ids.as_bytes()));
         self.0
-            .check_progress_iter(&validated_copy(data)?, undo, written)
+            .check_progress_iter(
+                &validated_copy(data)?,
+                undo,
+                written,
+                vertices(group, base),
+                vertices(group, middle),
+            )
             .map_err(diagnostic)
     }
 
@@ -304,4 +330,112 @@ impl CheckedEdit {
             })
             .collect()
     }
+}
+
+// Keep at most 64 KiB of staging data per column, even for the low-memory
+// reader. array.frombytes copies into the same mutable format as the fallback.
+#[derive(Default)]
+struct Column(Vec<[u8; 4]>);
+
+impl Column {
+    fn push(&mut self, out: &Bound<'_, PyAny>, word: [u8; 4]) -> PyResult<()> {
+        self.0.push(word);
+        if self.0.len() == 16_384 {
+            self.flush(out)?;
+        }
+        Ok(())
+    }
+
+    fn flush(&mut self, out: &Bound<'_, PyAny>) -> PyResult<()> {
+        if !self.0.is_empty() {
+            out.call_method1("frombytes", (self.0.as_flattened(),))?;
+            self.0.clear();
+        }
+        Ok(())
+    }
+}
+
+// Traverse Blender's live rows while attached. Snapshot validation still
+// checks all indices, duplicates and weights after the owned copy.
+#[pyfunction]
+fn _deform_columns(
+    py: Python<'_>,
+    vertices: &Bound<'_, PyAny>,
+    layer: &Bound<'_, PyAny>,
+    offsets: &Bound<'_, PyAny>,
+    groups: &Bound<'_, PyAny>,
+    weights: &Bound<'_, PyAny>,
+) -> PyResult<()> {
+    use pyo3::types::{PyList, PyString};
+    let threading = py.import("threading")?;
+    if !threading
+        .call_method0("current_thread")?
+        .is(&threading.call_method0("main_thread")?)
+    {
+        return Err(diagnostic(Error(
+            "thread",
+            "read memberships on Blender's main thread".into(),
+        )));
+    }
+    let n = vertices.len()?;
+    if n >= i32::MAX as usize {
+        return Err(diagnostic(Error(
+            "shape",
+            "too many vertex offsets for exchange 1".into(),
+        )));
+    }
+    let mut ends = Column::default();
+    let mut ids = Column::default();
+    let mut values = Column::default();
+    let mut scratch = Vec::new();
+    let mut count = 0i32;
+    let mut seen = 0;
+    let row_attr = PyString::intern(py, "groups");
+    let group = PyString::intern(py, "group");
+    let weight = PyString::intern(py, "weight");
+    let index = PyString::intern(py, "index");
+    let items = PyString::intern(py, "items");
+    for (i, v) in vertices.try_iter()?.enumerate() {
+        let v = v?;
+        if i >= n || v.getattr(&index)?.extract::<i64>()? != i as i64 {
+            return Err(diagnostic(Error(
+                "identity",
+                format!("unexpected deform vertex at {i}"),
+            )));
+        }
+        scratch.clear();
+        if layer.is_none() {
+            for pair in v.getattr(&row_attr)?.try_iter()? {
+                let pair = pair?;
+                scratch.push((
+                    pair.getattr(&group)?.extract::<i32>()?,
+                    pair.getattr(&weight)?.extract::<f32>()?,
+                ));
+            }
+        } else {
+            let row = v.get_item(layer)?.call_method0(&items)?;
+            for pair in row.cast::<PyList>()?.iter() {
+                scratch.push(pair.extract::<(i32, f32)>()?);
+            }
+        }
+        scratch.sort_unstable_by_key(|x| x.0);
+        for &(g, w) in &scratch {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| diagnostic(Error("shape", "too many memberships".into())))?;
+            ids.push(groups, g.to_ne_bytes())?;
+            values.push(weights, w.to_ne_bytes())?;
+        }
+        ends.push(offsets, count.to_ne_bytes())?;
+        seen += 1;
+    }
+    if seen != n {
+        return Err(diagnostic(Error(
+            "identity",
+            "deform vertex count changed while reading mesh".into(),
+        )));
+    }
+    ends.flush(offsets)?;
+    ids.flush(groups)?;
+    values.flush(weights)
 }

@@ -1,6 +1,6 @@
 # Native memory on layered skins
 
-Windows x64, 2026-12-26. [Run the packaged checks](INTEGRATION.md#run-the-probe)
+[Run the packaged checks](INTEGRATION.md#run-the-probe)
 with `--memory`. Each combination of Blender version, mesh and reader gets
 a fresh offline process and profile. Each value below is a single observation.
 Memory and elapsed time vary with allocator reuse and system load.
@@ -15,7 +15,29 @@ on initial capture, preflight, readback and recovery. No scene-size threshold
 selects a reader automatically. The tradeoff depends on the layers, number of
 live snapshots and available memory.
 
+## Distinct weight writes
+
+The [writer comparison](PERFORMANCE.md#memory) repeated the 200k keyed
+case with the same native reader and packed payloads. Each cell shows
+scalar → batched in MiB, one fresh process per build on Windows x64.
+Peaks include scene setup and checked Apply. Added commit subtracts
+private memory at the ready point. The probe checks the layer fingerprints
+again after interrupting a second write and verifying recovery.
+
+| Blender | Reader | Peak commit | Added commit | Peak working set |
+| --- | --- | ---: | ---: | ---: |
+| 4.5.9 | BMesh | 890.9 → 891.1 | 434.1 → 431.1 | 872.9 → 873.4 |
+| 4.5.9 | Direct | 568.9 → 573.3 | 112.9 → 111.1 | 557.4 → 562.0 |
+| 5.1.2 | BMesh | 992.1 → 986.9 | 431.4 → 433.8 | 895.6 → 891.6 |
+| 5.1.2 | Direct | 664.4 → 666.2 | 112.3 → 113.2 | 575.9 → 577.1 |
+
+Added commit changed by −3.0 to +2.4 MiB. The choice of
+membership reader still has a much larger effect on this fixture.
+
 ## Measurements
+
+These Windows x64 measurements from 2026-12-26 predate native membership
+packing and batched distinct weights.
 
 All memory figures are MiB. Paired values show **BMesh → direct**.
 Peak commit and peak working set include Blender, Python, the extension and the

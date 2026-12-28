@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Profile the installed probe in the same isolated process as the live checks."""
 from statistics import median
-from time import perf_counter
+from time import perf_counter, thread_time
+from types import SimpleNamespace
 import tracemalloc
 from unittest.mock import patch
 
@@ -47,7 +48,7 @@ def verify(data, expected):
     np.testing.assert_array_equal(data["offsets"], np.searchsorted(rows, np.arange(len(expected)+1)))
 
 
-def sample(mesh):
+def sample(mesh, adapter):
     times = {}
 
     def timed(key, method):
@@ -59,11 +60,15 @@ def sample(mesh):
         return run
 
     with patch.object(baton, "_memberships", timed("sparse", baton._memberships)):
-        data = timed("capture", baton.capture)(mesh)
+        start = thread_time()
+        data = timed("capture", adapter.capture)(mesh)
+        times["capture_cpu"] = thread_time() - start
     plan, times["convert"], times["transfer"] = native.prepare(data)
     with (patch.object(baton, "capture", timed("recapture", baton.capture)),
           patch.object(baton, "_write", timed("write", baton._write))):
-        timed("apply", probe.adapter.apply)(mesh, plan)
+        start = thread_time()
+        timed("apply", adapter.apply)(mesh, plan)
+        times["apply_cpu"] = thread_time() - start
     times["other_apply"] = times["apply"] - times["recapture"] - times["write"]
     return data, times
 
@@ -79,6 +84,27 @@ def batch_storage(plan):
     finally:
         tracemalloc.stop()
     print("Forward / inverse runs", len(forward), len(inverse), "traced peak bytes", peak)
+
+    # Count Blender calls and trace temporary writer storage separately from
+    # the packed payloads. No scene changes or RNA allocations in this sample.
+    class Counter:
+        calls = 0
+
+        def add(self, *args):
+            self.calls += 1
+
+        remove = add
+
+    counter = Counter()
+    target = SimpleNamespace(vertex_groups=dict.fromkeys((g for g, _, _ in forward), counter))
+    tracemalloc.start()
+    try:
+        baton._write(target, forward, baton._Journal(plan))
+        _, temporary = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    scalar_calls = sum(len(raw)//4 if isinstance(w, bytes) else 1 for _, w, raw in forward)
+    print("Writer calls scalar / default", scalar_calls, counter.calls, "traced peak bytes", temporary)
 
 
 def partial_write(mesh, original, adapter=probe.adapter):
@@ -129,25 +155,108 @@ def partial_write(mesh, original, adapter=probe.adapter):
     np.testing.assert_array_equal(actual, original)
 
 
+def remove_grid(mesh):
+    data = mesh.data
+    bpy.data.objects.remove(mesh, do_unlink=True)
+    bpy.data.meshes.remove(data)
+
+
+def interrupted_blocks(rig, adapter, refused):
+    # All three passes have several distinct runs in both directions.
+    mesh, original = grid(rig, 100, 150, 1 << 23)
+    # Cover very small normals and neighboring f32s around a stage boundary.
+    for i, value in enumerate((0., 2**-120, 0.5 - 2**-25, 0.5, 0.5 + 2**-24, 1.)):
+        mesh.vertex_groups["tip"].add((i,), value, "REPLACE")
+        original[i, 0] = value
+    mesh.vertex_groups["mask"].lock_weight = True
+    swapped = original[:, [2, 1, 0, 3]]
+    edit = native.prepare(adapter.capture(mesh))[0]
+    block = baton._write_block
+
+    def interrupt(method, stage, code, *, first=False, conflict=False, silent=False):
+        calls = blocks = 0
+
+        def inject(add, group, ids, values, journal):
+            nonlocal blocks
+            blocks += 1
+            if blocks != (1 if first else 2):
+                return block(add, group, ids, values, journal)
+            if first:
+                assert not journal.runs
+
+            def write(vertices, value, mode):
+                nonlocal calls
+                level = 0 if mode == "REPLACE" else (1 if value >= 2**-18 else 2)
+                if level == stage:
+                    calls += 1
+                    if calls == 3:
+                        if silent:
+                            return
+                        if conflict:
+                            add((vertices[0],), 0.625, "REPLACE")
+                            changed.append((group, vertices[0]))
+                        raise RuntimeError("interrupted weight block")
+                add(vertices, value, mode)
+            return block(write, group, ids, values, journal)
+
+        changed = []
+        with patch.object(baton, "_write_block", inject):
+            refused(code, method, mesh, edit)
+        assert calls >= 3
+        if conflict:
+            group, vertex = changed[0]
+            assert mesh.vertex_groups[group].weight(vertex) == 0.625
+        assert mesh.vertex_groups["mask"].lock_weight
+
+    for method, expected in ((adapter.apply, original), (adapter.revert, swapped)):
+        for phase in range(3):
+            interrupt(method, phase, "rolled_back")
+            verify(adapter.capture(mesh), expected)
+        method(mesh, edit)
+    verify(adapter.capture(mesh), original)
+    interrupt(adapter.apply, 1, "rollback_failed", conflict=True)
+    # Use a fresh target without removals or repeated values before the
+    # first packed block. Only the partial journal can authorize recovery.
+    remove_grid(mesh)
+    mesh, original = grid(rig, 100, 50, 1 << 23)
+    for i in range(0, len(original), 17):
+        value = (i + 1) / 2**18
+        mesh.vertex_groups["root"].add((i,), value, "REPLACE")
+        original[i, 2] = value
+    mesh.vertex_groups["mask"].lock_weight = True
+    edit = native.prepare(adapter.capture(mesh))[0]
+    interrupt(adapter.apply, 0, "rolled_back", first=True)
+    verify(adapter.capture(mesh), original)
+    interrupt(adapter.apply, 2, "rollback_failed", first=True, silent=True)
+    remove_grid(mesh)
+
+
 def profile(rig):
+    # Compare one change at a time. Each configuration sees both directions.
+    with patch.object(native, "_deform_columns", None):
+        fallback = baton.Adapter(native)
+    cases = (("python", fallback), ("native", probe.adapter), ("scalar", probe.adapter))
+    block = baton._write_block
     for width, height, levels in ((250, 200, 256), (400, 250, 131072)):
         mesh, original = grid(rig, width, height, levels)
         swapped = original[:, [2, 1, 0, 3]]
-        samples = []
+        samples = {name: [] for name, _ in cases}
         for i in range(4):
-            data, times = sample(mesh)
-            verify(data, swapped if i % 2 else original)
-            if i:
-                samples.append(times)
-        restored = baton.capture(mesh)
+            for j, (name, adapter) in enumerate(cases):
+                writer = (lambda *_: False) if name == "scalar" else block
+                with patch.object(baton, "_write_block", writer):
+                    data, times = sample(mesh, adapter)
+                verify(data, swapped if (i+j) % 2 else original)
+                if i:
+                    samples[name].append(times)
+        restored = probe.adapter.capture(mesh)
         verify(restored, original)
         distinct = sum(np.unique(col[col >= 0]).size for col in original[:, [0, 2]].T)
-        print("Profile", len(original), "vertices", len(data["weights"]), "memberships",
-              distinct, "distinct group/value pairs, median ms",
-              {k: round(median(s[k] for s in samples)*1000, 3) for k in samples[0]}, flush=True)
+        for name, runs in samples.items():
+            print("Profile", name, len(original), "vertices", len(data["weights"]), "memberships",
+                  distinct, "distinct group/value pairs, median ms",
+                  {k: round(median(s[k] for s in runs)*1000, 3) for k in runs[0]}, flush=True)
         batch_storage(native.prepare(restored)[0])
         if levels > len(original):
             partial_write(mesh, original)
-        data_block = mesh.data
-        bpy.data.objects.remove(mesh, do_unlink=True)
-        bpy.data.meshes.remove(data_block)
+        remove_grid(mesh)

@@ -32,8 +32,9 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
 
 - **Capture.** The probe compares topology and membership columns from both
   readers. It checks transformed coordinates, units, parent order, group
-  mapping, absent weights, explicit zeros and empty columns. Changing the
-  Python buffers after preparation leaves the Rust edit intact.
+  mapping, absent weights, explicit zeros and empty columns. It compares
+  native and Python output byte for byte, including a row split across two
+  blocks. Changing the Python buffers after preparation leaves the Rust edit intact.
 - **Invalid inputs.** Tests cover incompatible modules, mismatched shapes,
   float widths, byte order, noncontiguous storage, invalid indices, NaN and
   infinity. The thread check uses a mocked identity to avoid calling Blender
@@ -49,6 +50,11 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   If a selection change interrupts Revert after group removal, recovery
   restores the groups and weights and leaves the selection alone. An
   independent lock change blocks that restoration.
+- **Distinct weights.** Both readers interrupt the first block before any
+  other writes complete. They also interrupt each of the three passes in a
+  later block during Apply and Revert. The probe checks every
+  restored row against a dense reference. It also checks that a conflicting
+  write survives and a silently skipped addition prevents success.
 - **Group creation.** Tests cover collisions, interrupted appends, existing
   locks and active group selection. Real dependency graph handlers observe,
   rename or replace groups. The separate Create Groups action must never
@@ -58,10 +64,11 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
 
 - [Coordinated edits](PERFORMANCE.md#batch-measurements) cover one guarded
   source and three targets, including interrupted Apply and recovery.
-- Earlier [single-mesh timings](PERFORMANCE.md#single-mesh-measurements)
-  cover 50,000 and 100,000 vertices. The [memory study](MEMORY.md) compares
-  both readers on meshes up to 200,000 vertices with UV maps, attributes
-  and shape keys. These runs predate compact edits.
+- [Single-mesh timings](PERFORMANCE.md#single-mesh-measurements) compare
+  Python and native packing at 50,000 and 100,000 vertices.
+- The earlier [memory study](MEMORY.md) compares both readers on meshes
+  up to 200,000 vertices with UV maps, attributes and shape keys. Those
+  runs predate compact edits and native packing.
 
 ## Before production adoption
 

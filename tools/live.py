@@ -113,6 +113,7 @@ def malformed():
     refused("version", baton.Adapter, legacy)
     with patch.object(baton.threading, "current_thread", return_value=object()):
         refused("thread", baton.capture, ob)
+        refused("thread", baton._columns, [], pack=native._deform_columns)
         refused("thread", probe.adapter.apply, ob, edit)
     refused("edit_type", probe.adapter.apply, ob, object())
     refused("version", baton.Adapter, object())
@@ -171,6 +172,11 @@ def packed_parity():
     refused("progress", plan.check_progress, initial, False, [(0, array("i", [-1]).tobytes())])
     journal = [(g, raw) for g, _, raw in plan.packed(False)]
     refused("progress", plan.check_progress, initial, False, journal + journal[:1])
+    group, ids = journal[0]
+    refused("shape", plan._check_partial, initial, False, [], group, b"x", b"")
+    refused("progress", plan._check_partial, initial, False, journal, group, ids, b"")
+    removal, _, removed = next(run for run in plan.packed(False) if run[1] is None)
+    refused("progress", plan._check_partial, initial, False, [], removal, b"", removed)
     probe.adapter.apply(mesh, plan)
     plan.check_progress(baton.capture(mesh), False, journal)
     inverse = [(g, raw) for g, _, raw in plan.packed(True)]
@@ -275,6 +281,35 @@ def empty_columns():
     assert weights(mesh) == [{}]
 
 
+def column_checks():
+    from types import SimpleNamespace as Record
+
+    rows = [Record(index=i, groups=[]) for i in range(4)]
+    rows[1].groups = [Record(group=2, weight=-0.), Record(group=0, weight=0.1)]
+    pack = native._deform_columns
+    columns = baton._columns(rows, pack=pack)
+    assert columns[0].tolist() == [0, 0, 2, 2, 2]
+    assert columns[1].tolist() == [0, 2]
+    assert columns[2].tobytes() == array("f", [0.1, -0.]).tobytes()
+    refused("identity", baton._columns, rows[::-1], pack=pack)
+
+    class Short(list):
+        def __len__(self):
+            return super().__len__() + 1
+
+    refused("identity", baton._columns, Short(rows), pack=pack)
+    # Cross multiple output blocks, including one split inside a row.
+    many = [Record(index=i, groups=rows[1].groups) for i in range(32769)]
+    many[0].groups = many[0].groups[:1]
+    for old, new in zip(baton._columns(many), baton._columns(many, pack=pack), strict=True):
+        assert old.tobytes() == new.tobytes()
+    data = baton.capture(ob)
+    for code, group, weight in (("membership", 2, 1.), ("weight", 1, float("nan"))):
+        rows[1].groups[1] = Record(group=group, weight=weight)
+        data["offsets"], data["members"], data["weights"] = baton._columns(rows, pack=pack)
+        refused(code, native.prepare, data)
+
+
 def capture_parity():
     # Mixed face sizes, a loose edge, an isolated vertex and noncanonical group order.
     data = bpy.data.meshes.new("Domains")
@@ -298,7 +333,6 @@ def capture_parity():
     for adapter in (probe.adapter, direct):
         snapshot = baton.capture(mesh)
         plan = native.prepare(snapshot)[0]
-        plan.check(direct.capture(mesh), False)
         assert snapshot["edges"].tolist() == [list(e.vertices) for e in data.edges]
         assert snapshot["corners"].tolist() == [c.vertex_index for c in data.loops]
         assert snapshot["triangles"].tolist() == [list(t.loops) for t in data.loop_triangles]
@@ -306,7 +340,21 @@ def capture_parity():
             start, end = snapshot["offsets"][i:i+2]
             row = list(zip(snapshot["members"][start:end], snapshot["weights"][start:end]))
             assert row == sorted((g.group, g.weight) for g in v.groups)
-        adapter.apply(mesh, plan)
+        with patch.object(baton, "_python_columns", side_effect=AssertionError):
+            fast = adapter.capture(mesh)
+            plan.check(fast, False)
+            for name in ("offsets", "members", "weights"):
+                a, b = memoryview(snapshot[name]), memoryview(fast[name])
+                assert b.c_contiguous and not b.readonly and a.format == b.format
+                assert a.tobytes() == b.tobytes()
+            fast["weights"][0] = 0.5
+            adapter.apply(mesh, plan)
+    assert weights(mesh) == original
+    with patch.object(native, "_deform_columns", None):
+        legacy = baton.Adapter(native)
+        plan = native.prepare(legacy.capture(mesh))[0]
+        legacy.apply(mesh, plan)
+        legacy.revert(mesh, plan)
     assert weights(mesh) == original
     assert key.data[2].co.z == 3 and tuple(uv.uv[0].vector) == (0.25, 0.75)
 
@@ -391,7 +439,7 @@ def measure():
     samples = []
     for i in range(6):
         start = time.perf_counter()
-        data = baton.capture(mesh)
+        data = probe.adapter.capture(mesh)
         captured = time.perf_counter()
         plan, conversion, transfer = native.prepare(data)
         ready = time.perf_counter()
@@ -402,7 +450,7 @@ def measure():
     payload = sum(memoryview(v).nbytes for v in data.values() if isinstance(v, (np.ndarray, array)))
     tracemalloc.start()
     try:
-        captured = baton.capture(mesh)
+        captured = probe.adapter.capture(mesh)
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -418,6 +466,7 @@ packed_parity()
 stale()
 rest_edit()
 empty_columns()
+column_checks()
 capture_parity()
 evaluated()
 recovery(probe.adapter)
@@ -431,17 +480,19 @@ for low in (False, True):
     transactions["grouped_batch"](adapter, fixture, rig, weights)
     transactions["provision"](adapter, fixture, rig, weights)
     transactions["selection"](adapter, fixture, rig, weights, refused)
+scripts = Path(__file__).parent
+large = runpy.run_path(str(scripts / "large.py"))
 if "--memory" in sys.argv:
-    scripts = Path(__file__).parent
-    large = runpy.run_path(str(scripts / "large.py"))
     memory = runpy.run_path(str(scripts / "memory.py"))
     if sys.argv[-1].startswith("batch-"):
         transactions["profile"](rig, large, memory["counters"], sys.argv[-1])
     else:
         memory["measure"](rig, large, sys.argv[-1])
 else:
+    for low in (False, True):
+        large["interrupted_blocks"](rig, baton.Adapter(native, low_memory=low), refused)
     measure()
 if "--profile" in sys.argv:
-    runpy.run_path(str(Path(__file__).with_name("large.py")))["profile"](rig)
+    large["profile"](rig)
 print("Baton live checks passed")
 (home / "passed").touch()

@@ -68,6 +68,12 @@ BMesh throughout the transaction, use one `baton.Adapter(native, low_memory=True
 for capture and writes. Both readers sort memberships by group and read
 topology from the requested mesh.
 
+With the matching wheel, the adapter packs sparse rows in Rust on Blender's
+main thread. It sorts one vertex at a time and appends native-endian blocks
+to Python arrays. Temporary output buffers hold up to 64 KiB per column.
+The module-level `baton.capture` and adapters with a v0.2.0 wheel use the
+Python implementation. Both produce the same writable columns.
+
 Keep the buffers stable during `baton::python::copy`, including against
 native writers outside the GIL. PyO3 copies every column and extracts owned
 metadata. Buffer exports end before the call returns. Move the owned snapshot
@@ -101,10 +107,30 @@ changes. A fresh capture must match every field, including memberships,
 units, transforms, binding and ordered topology. Writes require editable,
 single-user mesh data without overrides.
 
+### Writing distinct values
+
+Blender accepts one weight for many vertices in `VertexGroup.add`. For
+packed runs with many distinct weights, the adapter processes at most
+8,192 vertices at once. For each target weight `w`, it computes two
+binary prefixes, `a = floor(w × 512) / 512` and
+`b = floor(w × 262144) / 262144`. It groups equal components and calls
+Blender to replace with `a`, then add `b - a` and `w - b`. It skips zero
+additions. Each prefix retains leading bits of the original f32, so both
+additions have exactly representable results. A zero replacement still
+creates a membership.
+
+Short blocks, subnormal weights and blocks with too many distinct
+remainders use the original per-vertex replacements. Recovery always
+uses direct replacements and removals. The batch encodings are unchanged.
+
 ### Verify and recover
 
 Baton reads back the result and compares it with the expected snapshot.
 On failure it checks which writes completed before attempting recovery.
+A partially written block records which vertex IDs reached each prefix.
+Rust derives the corresponding weights from the plan in the requested
+direction and verifies the whole snapshot. Any unexplained difference
+prevents an inverse on that target.
 A verified rollback restores memberships and weights. Blender may store
 the entries in a different internal order.
 
