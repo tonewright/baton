@@ -1,8 +1,8 @@
 # Native memory on layered skins
 
-[Run the packaged checks](INTEGRATION.md#run-the-probe)
+[Run the packaged checks](INTEGRATION.md#reproduce-the-profiles)
 with `--memory`. Each combination of Blender version, mesh and reader gets
-a fresh offline process and profile. Each value below is a single observation.
+a fresh offline process and profile. Each memory value is a single observation.
 Memory and elapsed time vary with allocator reuse and system load.
 
 ## Choosing a reader
@@ -15,10 +15,46 @@ on initial capture, preflight, readback and recovery. No scene-size threshold
 selects a reader automatically. The tradeoff depends on the layers, number of
 live snapshots and available memory.
 
+## Shape-key memory
+
+On Blender 4.5.9 and 5.1.2, `use_shape_key=False` reads base coordinates
+but still copies every key into a new BMesh. Initializing the BMesh with
+one temporary integer per vertex skips those copies and preserves the fast
+path for meshes without a deform layer. The reader still copies UVs and
+other attributes. The direct reader and meshes without shape keys use
+the same paths as v0.2.1.
+
+Values show v0.2.1 → updated reader in MiB on Windows x64.
+Both grids have two UV maps, custom attributes, Basis and 24 additional
+shape keys. Added commit subtracts private memory just before capture
+from peak commit through checked Apply. Both peaks include Blender and the scene.
+
+| Blender | Vertices | Peak commit | Added commit | Peak working set |
+| --- | ---: | ---: | ---: | ---: |
+| 4.5.9 | 100k | 548.9 → 461.4 | 213.8 → 127.5 | 545.0 → 447.9 |
+| 4.5.9 | 200k | 893.8 → 696.2 | 432.4 → 236.6 | 875.5 → 682.0 |
+| 5.1.2 | 100k | 661.7 → 560.9 | 231.0 → 130.3 | 560.6 → 463.7 |
+| 5.1.2 | 200k | 987.7 → 777.2 | 432.1 → 221.9 | 891.9 → 687.3 |
+
+The `--memory` probe records one capture and checked Apply per process.
+A separate timing comparison used both adapters with the same native wheel
+and mesh in one process per Blender version and grid. After one warm-up per
+adapter, six pairs alternated which adapter ran first. Each cycle captured
+the original weights, prepared an edit, applied it and reverted it. Values
+are median elapsed milliseconds per operation. Individual runs varied
+with system load.
+
+| Blender | Vertices | Capture | Checked Apply | Checked Revert |
+| --- | ---: | ---: | ---: | ---: |
+| 4.5.9 | 100k | 190.0 → 145.8 | 633.7 → 563.7 | 636.0 → 548.5 |
+| 4.5.9 | 200k | 330.0 → 284.8 | 1118.0 → 987.5 | 1104.8 → 975.0 |
+| 5.1.2 | 100k | 177.4 → 175.0 | 704.5 → 611.1 | 654.1 → 617.1 |
+| 5.1.2 | 200k | 380.1 → 352.4 | 1444.3 → 1383.0 | 1392.6 → 1248.6 |
+
 ## Distinct weight writes
 
-The [writer comparison](PERFORMANCE.md#memory) repeated the 200k keyed
-case with the same native reader and packed payloads. Each cell shows
+The [v0.2.1 writer comparison](PERFORMANCE.md#memory) used the 200k keyed
+mesh before the reader skipped shape-key layers. Each cell shows
 scalar → batched in MiB, one fresh process per build on Windows x64.
 Peaks include scene setup and checked Apply. Added commit subtracts
 private memory at the ready point. The probe checks the layer fingerprints
@@ -92,7 +128,7 @@ instrumentation. Use [the timing profiles](PERFORMANCE.md) for repeated samples.
   BMesh. The first load delta measures process growth while making the copy.
   Later loads can reuse or release memory. A prior lifetime high-water mark
   can hide a smaller peak during the test, which the runner flags.
-- The measured build stored an 8-byte optional value per changed destination
+- The 2026-12-26 build stored an 8-byte optional value per changed destination
   alongside a 24-byte change. This saved 6.08 MiB relative to duplicating
   all 398,190 changes in the 200k fixture. See the [batch comparison](PERFORMANCE.md#batch-measurements)
   for the newer compact representation. Both readers prepare forward and

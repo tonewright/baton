@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Reduced peak memory on meshes with shape keys. The default reader skips
+  their coordinate layers when copying vertex groups into a temporary BMesh.
+
 ## 0.2.1 — 2026-12-28
 
 - Accelerated sparse weight capture for both membership readers, including
