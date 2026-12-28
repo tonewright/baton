@@ -46,6 +46,9 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   simulate a silent short write, change a source mid-batch and alter an
   earlier target during final verification or recovery. A stale last target
   must prevent all writes. A replacement object must receive no inverse.
+  If a selection change interrupts Revert after group removal, recovery
+  restores the groups and weights and leaves the selection alone. An
+  independent lock change blocks that restoration.
 - **Group creation.** Tests cover collisions, interrupted appends, existing
   locks and active group selection. Real dependency graph handlers observe,
   rename or replace groups. The separate Create Groups action must never

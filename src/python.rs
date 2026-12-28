@@ -193,10 +193,15 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 #[pyclass(frozen)]
 struct ReadGuard(Snapshot);
 
+fn validated_copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
+    let snapshot = copy(data)?;
+    snapshot.validate().map_err(diagnostic)?;
+    Ok(snapshot)
+}
+
 #[pyfunction]
 fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
-    let s = copy(data)?;
-    s.validate().map_err(diagnostic)?;
+    let s = validated_copy(data)?;
     if s.evaluated {
         return Err(diagnostic(Error(
             "evaluated",
@@ -209,9 +214,7 @@ fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
 #[pymethods]
 impl ReadGuard {
     fn check(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let current = copy(data)?;
-        current.validate().map_err(diagnostic)?;
-        if self.0 != current {
+        if self.0 != validated_copy(data)? {
             return Err(diagnostic(Error(
                 "stale",
                 "source changed, repeat review".into(),
@@ -229,7 +232,6 @@ impl CheckedEdit {
         undo: bool,
         runs: Vec<(usize, Bound<'_, PyBytes>)>,
     ) -> PyResult<()> {
-        let current = copy(data)?;
         if runs.iter().any(|(_, ids)| ids.as_bytes().len() % 4 != 0) {
             return Err(diagnostic(Error(
                 "shape",
@@ -244,9 +246,8 @@ impl CheckedEdit {
                 .iter()
                 .map(move |&word| (*group, i32::from_ne_bytes(word)))
         });
-        current
-            .validate()
-            .and_then(|_| self.0.check_progress_iter(&current, undo, written))
+        self.0
+            .check_progress_iter(&validated_copy(data)?, undo, written)
             .map_err(diagnostic)
     }
 
@@ -255,18 +256,14 @@ impl CheckedEdit {
     }
 
     fn check_prefix(&self, data: &Bound<'_, PyAny>, appended: usize) -> PyResult<()> {
-        let current = copy(data)?;
-        current
-            .validate()
-            .and_then(|_| self.0.check_prefix(&current, appended))
+        self.0
+            .check_prefix(&validated_copy(data)?, appended)
             .map_err(diagnostic)
     }
 
     fn check_target(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        let current = copy(data)?;
-        current
-            .validate()
-            .and_then(|_| self.0.check_target(&current))
+        self.0
+            .check_target(&validated_copy(data)?)
             .map_err(diagnostic)
     }
 

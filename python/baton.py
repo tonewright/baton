@@ -98,8 +98,8 @@ def _original(ob, kind, *, check_layer=True):
 
 def _capture(ob, evaluated, writing, low_memory, refresh):
     # Never carry a caller's evaluated RNA handle across a depsgraph update.
-    _original(ob, "MESH", check_layer=False)
     if refresh:
+        _original(ob, "MESH", check_layer=False)
         bpy.context.view_layer.update()
     _original(ob, "MESH")
     if writing and (ob.data.users != 1 or not ob.is_editable or not ob.data.is_editable
@@ -163,13 +163,12 @@ def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=T
         raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
 
 
-# Only synchronous main-thread writes may set this journal. Keep packed
-# columns intact and materialize an interrupted prefix only on failure.
-_journal = None
 _BUSY = '_baton_active_transaction'
 
 
-def _write(ob, runs):
+def _write(ob, runs, journal):
+    # Keep packed columns intact. Only an interrupted run needs a prefix copy.
+    # Recovery writes have no journal because recovery never recurses.
     for index, value, raw in runs:
         group = ob.vertex_groups[index]
         vertices = memoryview(raw).cast("i")
@@ -183,13 +182,13 @@ def _write(ob, runs):
                     add((vertex,), weight, "REPLACE")
                     count += 1
             except BaseException:
-                if _journal is not None:
-                    _journal.append((index, raw[:4 * count]))
+                if journal is not None and count:
+                    journal.append((index, raw[:4 * count]))
                 raise
         else:
             group.add(vertices, value, "REPLACE")
-        if _journal is not None:
-            _journal.append((index, raw))
+        if journal is not None:
+            journal.append((index, raw))
 
 
 class Selection(NamedTuple):
@@ -248,7 +247,6 @@ class Adapter:
         return data
 
     def _plan(self, edit, direction):
-        _main()
         if type(edit) is not self._edit_type:
             raise ValueError("edit_type", "prepare the edit with this extension's native module")
         if direction not in ("apply", "revert", "create_groups"):
@@ -322,7 +320,7 @@ _in_flight = set()
 def _foreign_handlers():
     handlers = bpy.app.handlers
     return bool(handlers.depsgraph_update_pre) or any(
-        not getattr(fn, "_baton_receipt_observer", False)
+        getattr(fn, "_baton_receipt_observer", False) is not True
         for fn in handlers.depsgraph_update_post)
 
 
@@ -453,7 +451,6 @@ class _Step:
         self.edit.check_prefix(self.read(), self.count)
 
     def write(self):
-        global _journal
         if self.create_only:
             _receipts.pop(self.edit, None)
             self.resize(True)
@@ -463,16 +460,13 @@ class _Step:
         if self.names and not self.undo:
             self.resize(True)
         self.phase = "weights"
-        _journal = self.written
-        try:
-            _write(self.ob, self.forward)
-        finally:
-            _journal = None
+        _write(self.ob, self.forward, self.written)
         if self.names and self.undo:
             self.edit.check_prefix(self.read(), self.count)
+            # Keep this phase through readback. Once removed, these groups
+            # must be recreated before the weights can be restored.
             self.phase = "groups"
             self.resize(False)
-        self.phase = "done"
 
     def verify(self, after, *, initial=False, reviewed=False):
         self.edit.check(self.read(), after)
@@ -492,11 +486,15 @@ class _Step:
                 self.edit.check_prefix(state, self.count)
             else:
                 self.edit.check_progress(state, self.undo, self.written)
-        if self.names and self.undo:
-            if self.phase != "weights":
-                self.resize(True)
-        if self.undo or self.phase != "groups":
-            _write(self.ob, self.inverse)
+        if self.phase == "groups" and self.undo:
+            # Recreate the removed suffix before restoring its memberships.
+            self.resize(True)
+        elif not completed and not self.written:
+            # The journal check proved the weights are still at entry.
+            if self.names and not self.undo and self.count:
+                self.resize(False)
+            return
+        _write(self.ob, self.inverse, None)
         if self.names and not self.undo:
             self.edit.check_prefix(self.read(), self.count)
             self.resize(False)
@@ -512,6 +510,9 @@ def _recover(steps, statuses, started, completed):
     errors = []
 
     def fail(i, exc, uncertain):
+        # Recovery lost proof of the group identities. An old receipt cannot
+        # authorize a later removal, even if Blender reuses the addresses.
+        steps[i].remember(False)
         code, detail = _diagnostic(exc)
         statuses[i] = "conflicted" if not uncertain and code == "stale" else "unknown"
         errors.append((i, code, detail))
@@ -558,7 +559,6 @@ def _inspect_additions(steps, statuses, started):
 
 def _unique(seen, ob):
     try:
-        _original(ob, "MESH", check_layer=False)
         ids = ob.session_uid, ob.data.session_uid
     except (ReferenceError, AttributeError) as exc:
         raise ValueError("capture", "refresh the mesh and rig") from exc
@@ -582,20 +582,24 @@ def _run(adapter, items, guards, direction, dry=False):
 
 
 def _item(ob, value, selection=None):
+    # Reject evaluated RNA handles before the first graph update can free them.
+    try:
+        _original(ob, "MESH", check_layer=False)
+    except (ReferenceError, AttributeError) as exc:
+        raise ValueError("capture", "refresh the mesh and rig") from exc
     return ob, value, selection
 
 
 def _transaction(adapter, items, guards, direction, dry):
     statuses = ["untouched"] * len(items)
     steps = []
+    dependencies = []
     index = guard_index = None
     started = completed = 0
 
     def sources():
         nonlocal guard_index
-        for guard_index, (ob, guard, selection) in enumerate(guards):
-            if type(guard) is not adapter._native.ReadGuard:
-                raise ValueError("guard_type", "use this module's immutable read guard")
+        for guard_index, (ob, guard, selection) in enumerate(dependencies):
             guard.check(capture(ob, low_memory=adapter._low_memory, _refresh=False))
             _check_selection(ob, selection)
         guard_index = None
@@ -606,7 +610,13 @@ def _transaction(adapter, items, guards, direction, dry):
         for index, item in enumerate(items):
             ob, edit, selection = _item(*item)
             steps.append(_Step(adapter, ob, edit, direction, selection, dry))
-        guards = tuple(_item(*item) for item in guards)
+        index = None
+        for guard_index, item in enumerate(guards):
+            ob, guard, selection = _item(*item)
+            if type(guard) is not adapter._native.ReadGuard:
+                raise ValueError("guard_type", "use this module's immutable read guard")
+            dependencies.append((ob, guard, selection))
+        guard_index = None
         # Flush graph callbacks once per boundary. No further graph update
         # between checking dependencies and touching the current target.
         bpy.context.view_layer.update()
@@ -614,8 +624,9 @@ def _transaction(adapter, items, guards, direction, dry):
         for index, step in enumerate(steps):
             _unique(seen, step.ob)
         index = None
-        for guard_index, (ob, _, _) in enumerate(guards):
+        for guard_index, (ob, _, _) in enumerate(dependencies):
             _unique(seen, ob)
+        guard_index = None
         # Check the first writer last. Its preflight and source checks
         # are also its prewrite checks, in the same graph revision.
         for index in range(1, len(steps)):
@@ -644,6 +655,7 @@ def _transaction(adapter, items, guards, direction, dry):
         # The last readback already belongs to the final graph revision.
         # With callbacks, flush any follow-up changes and recheck all items.
         if len(steps) > 1 or guards:
+            index = None
             remaining = len(steps) - 1
             if _foreign_handlers():
                 bpy.context.view_layer.update()

@@ -26,9 +26,9 @@ print("Probe", bpy.app.version_string, sys.version.split()[0], np.__version__)
 probe.register()
 
 
-def refused(code, fn, *args):
+def refused(code, fn, *args, **kwargs):
     try:
-        fn(*args)
+        fn(*args, **kwargs)
     except ValueError as exc:
         assert len(exc.args) == 2 and exc.args[0] == code and exc.args[1], exc
     else:
@@ -322,8 +322,17 @@ def evaluated():
     native.inspect(evaluated)
     refused("evaluated", native.prepare, evaluated)
     refused("evaluated", native.prepare, baton.Adapter(native, low_memory=True).capture(mesh, evaluated=True))
+    plan = prepare(mesh)
+    guard = probe.adapter.guard(probe.adapter.capture(mesh))
+    target = fixture(rig)
+    target_plan = prepare(target)
     live = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
     refused("evaluated", baton.capture, live)
+    # A graph update may invalidate an evaluated object before it can be checked.
+    with patch.object(baton, "bpy") as api:
+        refused("evaluated", probe.adapter.preflight, live, plan)
+        refused("evaluated", probe.adapter.apply_many, [(target, target_plan)], guards=[(live, guard)])
+        api.context.view_layer.update.assert_not_called()
     assert weights(mesh) == before
     probe.swap(mesh)
     assert weights(mesh) == expected
@@ -357,11 +366,11 @@ def recovery(adapter):
         plan = prepare(mesh)
         calls = []
 
-        def partial(target, runs):
+        def partial(target, runs, journal):
             calls.append(1)
             if len(calls) > 1:
-                return write(target, runs)
-            write(target, runs[:3])
+                return write(target, runs, journal)
+            write(target, runs[:3], journal)
             assert weights(target) not in (before, expected)
             if kind == "lost_target":
                 target.data = target.data.copy()

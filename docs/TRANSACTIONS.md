@@ -164,11 +164,15 @@ each result and the final batch.
 
 On success the batch returns `BatchResult` with code `ok`. A transaction
 failure raises `BatchError`, a `ValueError(code, detail)` with `.result`.
-The result includes the zero-based target `index` when applicable, optional
-`guard_index`, original `cause` as a code and detail, and any recovery
-failures as `(target_index, code, detail)`. A failed graph refresh during
-inspection of group creation has no target index (`None`). Off-thread calls
-(`thread`) and nested writes (`nested`) raise plain `ValueError` before the batch starts.
+Off-thread calls (`thread`) and nested writes (`nested`) raise plain
+`ValueError` before the batch starts.
+
+- `index` identifies the current target. `guard_index` identifies a failing
+  source. Both are zero-based. A source failure before a particular write
+  can set both. Initial and final source checks have no target index.
+- `cause` holds the original code and detail. Each entry in `recovery` is
+  `(target_index, code, detail)`. A graph refresh failure during inspection
+  of group creation has no target index (`None`).
 
 | Per-target status | Meaning |
 | --- | --- |
@@ -187,7 +191,8 @@ through completed targets, checking each before restoring it.
 
 - `rolled_back` means Baton verified the entry state of every started target.
 - `rollback_failed` means at least one target could not be restored or
-  verified. Stop and inspect the scene. Check `result.recovery` for details.
+  verified. Baton discards the group ownership record for each such target.
+  Stop and inspect the scene. Check `result.recovery` for details.
 - `creation_failed` applies only to [Create Groups](#creating-groups-with-other-add-ons).
   The adapter inspects the additions and leaves them in place.
 
