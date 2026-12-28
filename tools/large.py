@@ -2,6 +2,7 @@
 """Profile the installed probe in the same isolated process as the live checks."""
 from statistics import median
 from time import perf_counter, thread_time
+from types import SimpleNamespace
 import tracemalloc
 from unittest.mock import patch
 
@@ -95,10 +96,10 @@ def batch_storage(plan):
         remove = add
 
     counter = Counter()
-    counter.vertex_groups = dict.fromkeys((g for g, _, _ in forward), counter)
+    target = SimpleNamespace(vertex_groups=dict.fromkeys((g for g, _, _ in forward), counter))
     tracemalloc.start()
     try:
-        baton._write(counter, forward, baton._Journal())
+        baton._write(target, forward, baton._Journal(plan))
         _, temporary = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
@@ -154,6 +155,12 @@ def partial_write(mesh, original, adapter=probe.adapter):
     np.testing.assert_array_equal(actual, original)
 
 
+def remove_grid(mesh):
+    data = mesh.data
+    bpy.data.objects.remove(mesh, do_unlink=True)
+    bpy.data.meshes.remove(data)
+
+
 def interrupted_blocks(rig, adapter, refused):
     # All three passes have several distinct runs in both directions.
     mesh, original = grid(rig, 100, 150, 1 << 23)
@@ -166,14 +173,16 @@ def interrupted_blocks(rig, adapter, refused):
     edit = native.prepare(adapter.capture(mesh))[0]
     block = baton._write_block
 
-    def interrupt(method, stage, code, *, conflict=False, silent=False):
+    def interrupt(method, stage, code, *, first=False, conflict=False, silent=False):
         calls = blocks = 0
 
         def inject(add, group, ids, values, journal):
             nonlocal blocks
             blocks += 1
-            if blocks != (1 if silent else 2):
+            if blocks != (1 if first else 2):
                 return block(add, group, ids, values, journal)
+            if first:
+                assert not journal.runs
 
             def write(vertices, value, mode):
                 nonlocal calls
@@ -206,12 +215,20 @@ def interrupted_blocks(rig, adapter, refused):
         method(mesh, edit)
     verify(adapter.capture(mesh), original)
     interrupt(adapter.apply, 1, "rollback_failed", conflict=True)
-    # A fresh plan is necessary after an unattributed change.
+    # Use a fresh target without removals or repeated values before the
+    # first packed block. Only the partial journal can authorize recovery.
+    remove_grid(mesh)
+    mesh, original = grid(rig, 100, 50, 1 << 23)
+    for i in range(0, len(original), 17):
+        value = (i + 1) / 2**18
+        mesh.vertex_groups["root"].add((i,), value, "REPLACE")
+        original[i, 2] = value
+    mesh.vertex_groups["mask"].lock_weight = True
     edit = native.prepare(adapter.capture(mesh))[0]
-    interrupt(adapter.apply, 2, "rollback_failed", silent=True)
-    data = mesh.data
-    bpy.data.objects.remove(mesh, do_unlink=True)
-    bpy.data.meshes.remove(data)
+    interrupt(adapter.apply, 0, "rolled_back", first=True)
+    verify(adapter.capture(mesh), original)
+    interrupt(adapter.apply, 2, "rollback_failed", first=True, silent=True)
+    remove_grid(mesh)
 
 
 def profile(rig):
@@ -242,6 +259,4 @@ def profile(rig):
         batch_storage(native.prepare(restored)[0])
         if levels > len(original):
             partial_write(mesh, original)
-        data_block = mesh.data
-        bpy.data.objects.remove(mesh, do_unlink=True)
-        bpy.data.meshes.remove(data_block)
+        remove_grid(mesh)

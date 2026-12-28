@@ -54,6 +54,12 @@ struct Delta {
     after: WeightKey,
 }
 
+impl Delta {
+    fn destination(&self, undo: bool) -> WeightKey {
+        if undo { self.before } else { self.after }
+    }
+}
+
 /// A checked plan retaining the original state and reversible sparse changes.
 #[derive(Debug)]
 pub struct Edit {
@@ -283,13 +289,13 @@ impl Edit {
             .map(|id| (id, Stage::Full))
             .chain(base.into_iter().map(|id| (id, Stage::Base)))
             .chain(middle.into_iter().map(|id| (id, Stage::Middle)));
-        let destination = |c: &Delta| if undo { c.before } else { c.after };
         for ((group, vertex), stage) in entries {
             let i = self
                 .changes
                 .binary_search_by_key(&(vertex, group), |c| (c.vertex, c.group as usize))
                 .map_err(|_| Error("progress", "unplanned destination".into()))?;
-            if !matches!(stage, Stage::Full) && destination(&self.changes[i]).value().is_none() {
+            if !matches!(stage, Stage::Full) && self.changes[i].destination(undo).value().is_none()
+            {
                 return Err(Error("progress", "cannot split a removal".into()));
             }
             if done[i].replace(stage).is_some() {
@@ -299,14 +305,8 @@ impl Edit {
         // Derive intermediate values from the immutable plan. The journal
         // identifies completed calls, never supplies replacement weights.
         self.check_weights(&current.weights, |i, c| match done[i] {
-            None => {
-                if undo {
-                    c.after
-                } else {
-                    c.before
-                }
-            }
-            Some(stage) => stage.weight(destination(c)),
+            None => c.destination(!undo),
+            Some(stage) => stage.weight(c.destination(undo)),
         })
     }
 
@@ -362,7 +362,7 @@ impl Edit {
         let mut keys: Vec<_> = self
             .changes
             .iter()
-            .map(|c| (c.group, if undo { c.before } else { c.after }, c.vertex))
+            .map(|c| (c.group, c.destination(undo), c.vertex))
             .collect();
         keys.sort_unstable();
         let mut vertices = Vec::new();

@@ -52,8 +52,8 @@ order using the original writer.
 
 ### Fresh processes
 
-Arrows compare the build with native membership packing before this change
-with the batched writer. BMesh results are medians of three fresh processes
+Arrows show scalar → batched writes. Both builds use native membership
+packing. BMesh results are medians of three fresh processes
 per build and host, reversing the build order for the middle pair. Direct
 results are one run per build. Times are elapsed milliseconds. Process
 peak commit includes Blender, reference data and retained allocator pages
@@ -72,8 +72,9 @@ Apply and Revert took longer. The scalar Apply times alone ranged from
 
 ### Same-process comparison
 
-A separate timing run kept one BMesh reader, source guard, three edits
-and selection evidence alive in the same process per host. Each of five
+The [paired benchmark](../tools/transactions.py) keeps one BMesh reader,
+source guard, three edits and selection evidence in the same process per
+host. Run `--batch-profile` and look for the `Paired` lines. Each of five
 pairs ran Apply and Revert with each writer, reversing the order every
 pair. The scalar case disabled only `_write_block`, as in the
 [single-mesh probe](../tools/large.py). The test verified all four original
@@ -98,7 +99,8 @@ byte per destination.
 The probe replays the packed writes against a call counter outside the timed
 runs. This measures writer scratch space with `tracemalloc` separately from
 the payloads and Blender's native allocations. On the 100k grid it recorded
-289 KiB on both Blender versions. [Layered mesh measurements](MEMORY.md) cover native process peaks
+289 KiB on both Blender versions. [Layered mesh measurements](MEMORY.md)
+cover native process peaks
 with UVs, custom attributes and shape keys.
 
 ### Safety checks

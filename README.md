@@ -45,8 +45,8 @@ pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 [Register Baton](docs/INTEGRATION.md#embed-baton) in your module and bundle its wheel and
 [baton.py](python/baton.py) in one extension ZIP. Pin the crate and adapter to the same commit.
-Upgrading from v0.1.0? Rebuild your wheel and replace the adapter together.
-[Baton 0.2.0](docs/TRANSACTIONS.md#compatibility) adds Revert and coordinated edits while keeping exchange 1.
+To upgrade, rebuild the wheel, replace the adapter and restart Blender.
+The [exchange and capability versions](docs/TRANSACTIONS.md#compatibility) are unchanged since v0.2.0.
 
 <details>
 <summary><strong>Try it in Rust</strong> · Edit one weight without Blender or Python</summary>
@@ -90,9 +90,10 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
-Use `adapter.capture(mesh)` for [native membership packing](docs/PERFORMANCE.md#single-mesh-measurements).
-For large sets of distinct weights, the adapter [batches exact values](docs/CONTRACT.md#writing-distinct-values).
-On the 100,000-vertex test mesh this reduced Blender write calls from 186,426 to 17,960.
+Use `adapter.capture(mesh)` to pack group memberships in Rust. Apply and Revert
+[batch distinct weights](docs/CONTRACT.md#writing-distinct-values) while preserving exact f32 values.
+On the [100,000-vertex test mesh](docs/PERFORMANCE.md#single-mesh-measurements) this reduced
+Blender write calls from 186,426 to 17,960. Repeated weights already share a call.
 
 | Blender on Windows x64 | Apply to three meshes | Peak process commit through recovery |
 | :--- | ---: | ---: |

@@ -174,8 +174,18 @@ _BUSY = '_baton_active_transaction'
 
 # A single interrupted block can contain two adjacent stages of a weight.
 # Keep the normal journal compact. Copy partial vertex lists only on failure.
-class _Journal(list):
-    partial = None
+class _Journal:
+    def __init__(self, edit):
+        self.runs = []
+        self.partial = None
+        # Older wheels can only verify completed replacements.
+        self.can_split = callable(getattr(edit, "_check_partial", None))
+
+    def check(self, edit, state, undo):
+        if self.partial is None:
+            edit.check_progress(state, undo, self.runs)
+        else:
+            edit._check_partial(state, undo, self.runs, *self.partial)
 
     def interrupt(self, group, stage, ids, count):
         done = bytes(ids[:count])
@@ -185,7 +195,7 @@ class _Journal(list):
         elif stage == 1:
             self.partial = group, bytes(ids[count:]), done
         else:
-            self.append((group, done))
+            self.runs.append((group, done))
             self.partial = group, b"", bytes(ids[count:])
 
 
@@ -201,8 +211,8 @@ def _write_block(add, group, vertices, weights, journal):
     bits = w.view(np.uint32)
     if np.any((bits > 0) & (bits < 0x00800000)):
         return False  # Avoid subnormal arithmetic on hosts that flush to zero.
-    base = np.floor(w * 512.) / 512.
-    middle = np.floor(w * 262144.) / 262144.
+    base = np.floor(w * 512.0) / 512.0
+    middle = np.floor(w * 262_144.0) / 262_144.0
     tail = w - middle
     tail_order = None
     if tail.any():
@@ -218,13 +228,14 @@ def _write_block(add, group, vertices, weights, journal):
         for i, part in enumerate((base, middle - base, tail)):
             if i and not part.any():
                 continue
-            order = None
-            if i == 1:
+            if i == 0:
+                rows = vertices
+            elif i == 1:
                 order = part.argsort(kind="stable")
-                part = part[order]
-            elif i == 2:
-                order = tail_order
-            stage, active, start = i, vertices if order is None else memoryview(ids[order]), 0
+                part, rows = part[order], memoryview(ids[order])
+            else:
+                rows = memoryview(ids[tail_order])
+            stage, active, start = i, rows, 0
             values = memoryview(part)
             ends = (np.flatnonzero(part[1:] != part[:-1]) + 1).tolist()
             ends.append(len(part))
@@ -256,7 +267,7 @@ def _write(ob, runs, journal):
                 for start in range(0, len(vertices), _BLOCK):
                     ids = vertices[start:start + _BLOCK]
                     values = weights[start:start + _BLOCK]
-                    if (len(ids) >= _BLOCK // 2 and isinstance(journal, _Journal)
+                    if (len(ids) >= _BLOCK // 2 and journal is not None and journal.can_split
                             and _write_block(add, index, ids, values, journal)):
                         count += len(ids)
                         continue
@@ -265,12 +276,12 @@ def _write(ob, runs, journal):
                         count += 1
             except BaseException:
                 if journal is not None and count:
-                    journal.append((index, raw[:4 * count]))
+                    journal.runs.append((index, raw[:4 * count]))
                 raise
         else:
             group.add(vertices, value, "REPLACE")
         if journal is not None:
-            journal.append((index, raw))
+            journal.runs.append((index, raw))
 
 
 class Selection(NamedTuple):
@@ -467,7 +478,7 @@ class _Step:
                 raise ValueError("group_plan", "approve only missing groups with no weight changes")
         elif not dry:
             self.forward, self.inverse = batches(self.undo), batches(not self.undo)
-        self.written = _Journal() if hasattr(edit, "_check_partial") else []
+        self.written = _Journal(edit)
         self.phase = "groups" if self.names and not self.undo else "weights"
 
     def read(self):
@@ -564,7 +575,6 @@ class _Step:
             self.remember(after)
 
     def restore(self, completed):
-        partial = getattr(self.written, "partial", None)
         if completed:
             self.verify(not self.undo)
         else:
@@ -572,14 +582,12 @@ class _Step:
             self.ownership(False)
             if self.phase == "groups":
                 self.edit.check_prefix(state, self.count)
-            elif partial is not None:
-                self.edit._check_partial(state, self.undo, self.written, *partial)
             else:
-                self.edit.check_progress(state, self.undo, self.written)
+                self.written.check(self.edit, state, self.undo)
         if self.phase == "groups" and self.undo:
             # Recreate the removed suffix before restoring its memberships.
             self.resize(True)
-        elif not completed and not self.written and partial is None:
+        elif not completed and not self.written.runs and self.written.partial is None:
             # The journal check proved the weights are still at entry.
             if self.names and not self.undo and self.count:
                 self.resize(False)
@@ -739,7 +747,7 @@ def _transaction(adapter, items, guards, direction, dry):
             step.verify(not step.undo, initial=True, reviewed=True)
             completed += 1
             # A completed item only needs its inverse and endpoint checks.
-            step.written.clear()
+            step.written = None
             step.forward = None
             statuses[index] = "created" if step.create_only else "restored" if step.undo else "applied"
         # The last readback already belongs to the final graph revision.

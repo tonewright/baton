@@ -50,8 +50,9 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   If a selection change interrupts Revert after group removal, recovery
   restores the groups and weights and leaves the selection alone. An
   independent lock change blocks that restoration.
-- **Distinct weights.** Both readers interrupt each of the three write
-  passes in a later block during Apply and Revert. The probe checks every
+- **Distinct weights.** Both readers interrupt the first block before any
+  other writes complete. They also interrupt each of the three passes in a
+  later block during Apply and Revert. The probe checks every
   restored row against a dense reference. It also checks that a conflicting
   write survives and a silently skipped addition prevents success.
 - **Group creation.** Tests cover collisions, interrupted appends, existing
