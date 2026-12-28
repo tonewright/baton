@@ -2,14 +2,16 @@
 
 ## Unreleased
 
-- Added public preflight, checked Revert, coordinated weight edits and owned
-  read guards. Failures report individual target states and recovery details.
-- Added explicit append-only group plans and optional original vertex selection
-  evidence. See [transaction limits and migration](docs/TRANSACTIONS.md).
-- Added an explicit Create Groups action for sessions with other add-ons'
-  dependency-graph handlers. It never removes groups and requires fresh review.
-- Reduced retained edit and recovery data and avoided redundant batch captures.
-  See [measurements](docs/TRANSACTIONS.md#batch-measurements).
+Exchange 1 is unchanged. [Upgrade the adapter and wheel together](docs/TRANSACTIONS.md#compatibility).
+
+- Added preflight and checked Revert for weight edits.
+- Added multi-mesh Apply and Revert with source guards, optional vertex
+  selection checks and per-target recovery reports.
+- Added reversible group plans and a separate Create Groups action for
+  sessions with other add-ons' dependency graph handlers. The separate
+  action leaves groups in place and requires a fresh review.
+- Reduced edit storage and the number of full captures per batch.
+  See [measurements](docs/PERFORMANCE.md#batch-measurements).
 
 ## 0.1.0 — 2026-12-26
 

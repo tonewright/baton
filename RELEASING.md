@@ -12,7 +12,8 @@ only builds and tests.
   for [adapted code and dependencies](docs/CREDITS.md).
 - Review the [changelog](CHANGELOG.md), crate versions, minimum Rust version,
   ABI tag, Blender manifest and [version boundaries](docs/INTEGRATION.md#embed-baton).
-  Record incompatible changes to the exchange or consumer API explicitly.
+  Check [adapter and wheel compatibility](docs/TRANSACTIONS.md#compatibility)
+  even when the exchange version stays the same. Document incompatible changes.
 - Run the [local checks](CONTRIBUTING.md#local-checks) from the clean tree.
   Confirm the Linux and Windows jobs pass on the same revision. Inspect
   `dist/baton_probe.zip` and its generated notices. The package tests check

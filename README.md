@@ -1,20 +1,57 @@
-# Baton
+<h1 align="center">Baton</h1>
 
-[![Check Baton](https://github.com/tonewright/baton/actions/workflows/check.yml/badge.svg?branch=main&event=push)](https://github.com/tonewright/baton/actions/workflows/check.yml)
-[![License GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue)](LICENSE)
-[![Rust 1.95 or later](https://img.shields.io/badge/rust-1.95%2B-orange)](Cargo.toml)
+<p align="center">Checked vertex weight edits for Blender extensions written in Rust.</p>
 
-Baton lets a Blender extension read a skinned mesh and its armature into Rust,
-then apply vertex weights only if the captured state still matches. It checks
-the result in Blender and attempts a verified rollback if a write fails.
+<p align="center">
+  <a href="https://github.com/tonewright/baton/actions/workflows/check.yml"><img src="https://github.com/tonewright/baton/actions/workflows/check.yml/badge.svg?branch=main&amp;event=push" alt="Check Baton"></a>
+  <img src="https://img.shields.io/badge/Rust-1.95%2B-d9c08a?labelColor=161920" alt="Rust 1.95 or later">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--or--later-d9c08a?labelColor=161920" alt="GPL-3.0-or-later"></a>
+</p>
 
-Your extension ships one ZIP with its own native wheel and a small Python
-adapter. You supply the operation and UI. The default Rust crate has no
-dependencies and runs without Python or Blender.
+<p align="center">
+  <a href="#install">Install</a> ·
+  <a href="docs/INTEGRATION.md#run-the-probe">Blender probe</a> ·
+  <a href="docs/CONTRACT.md">Exchange contract</a> ·
+  <a href="docs/TRANSACTIONS.md">Apply and revert</a> ·
+  <a href="#performance">Performance</a>
+</p>
 
-## Try a checked edit
+Capture a mesh and its rest armature, compute new weights in Rust and apply them in Blender.
+Baton rejects a plan if the captured data changes after preview. It reads back each mesh
+after writing and checks what changed before attempting recovery on failure.
 
-With Rust 1.95 or later, run this from a source checkout.
+## Choose an operation
+
+| Task | API | What Baton checks |
+| :--- | :--- | :--- |
+| [Read a mesh](docs/CONTRACT.md) | `adapter.capture` | Object and rig identity, binding and vertex order |
+| [Edit one mesh](#edit-one-mesh) | `preflight`, `apply`, `revert` | The full snapshot before Apply and the expected result before Revert |
+| [Edit several meshes](docs/TRANSACTIONS.md#edit-several-meshes) | `apply_many`, `revert_many` | All targets, supplied source guards and optional vertex selections |
+| [Add missing groups](docs/TRANSACTIONS.md#group-creation) | `Edit::with_groups`, `create_groups` | Exact bone names, group order, locks and existing weights |
+
+Writes require an editable, single-user mesh in Object Mode with one Armature modifier.
+Evaluated meshes are read-only. Your extension chooses the weights and provides the UI and Blender undo.
+
+## Install
+
+Build Baton into your extension's native module. With a Baton checkout beside your Rust
+crate, add these dependencies to `Cargo.toml`.
+
+```toml
+[dependencies]
+baton = { path = "../baton", features = ["python"] }
+pyo3 = { version = "0.30", features = ["abi3-py311"] }
+```
+
+[Register Baton](docs/INTEGRATION.md#embed-baton) in your module and bundle its wheel and
+[baton.py](python/baton.py) in one extension ZIP. Pin the crate and adapter to the same commit.
+[v0.1.0](https://github.com/tonewright/baton/releases/tag/v0.1.0) supports single-mesh Apply.
+For Revert and coordinated edits, check the [required capabilities](docs/TRANSACTIONS.md#compatibility).
+
+<details>
+<summary><strong>Try it in Rust</strong> · Edit one weight without Blender or Python</summary>
+
+Run the [example](examples/checked_edit.rs) from the Baton checkout with Rust 1.95 or later.
 
 ```sh
 cargo run --locked --example checked_edit
@@ -24,68 +61,47 @@ cargo run --locked --example checked_edit
 Arm 0.25 -> 0.75, Mask 0.50 unchanged, stale replay rejected
 ```
 
-The [example](examples/checked_edit.rs) puts the mask first. Bone 0 maps to
-**group 1**, so copying the bone index would overwrite the mask. Baton checks
-the name mapping, keeps the old value for recovery and rejects the same edit
-once its input weights have changed.
+The mask occupies group 0. Bone 0 maps to group 1, so the example looks up the group
+before changing the arm weight. It then simulates readback and rejects a second Apply.
 
-## Use it in Blender
+</details>
 
-Enable the `python` feature in your PyO3 module and bundle [baton.py](python/baton.py)
-beside your extension's `__init__.py`. The [probe extension](example/) shows
-the whole call on a synthetic mesh object in Object Mode.
+## Edit one mesh
+
+In the [probe extension](example/), `native.prepare` swaps the weights of two deform groups.
+Replace it with your own Rust operation. Run the adapter on Blender's main thread.
 
 ```python
 from . import baton
 from tonewright_probe_v1_bindings import tonewright_probe_v1 as native
 
 adapter = baton.Adapter(native)
-edit, conversion_s, transfer_s = native.prepare(adapter.capture(mesh))
+edit, _, _ = native.prepare(adapter.capture(mesh))
 adapter.apply(mesh, edit)
+
+# Call this only when the user chooses Revert.
+def revert_weights():
+    adapter.revert(mesh, edit)
 ```
 
-Here `prepare` swaps two deform groups. Replace it with your own Rust operation.
-Capture and application run on Blender's main thread. The Rust operation can
-release the GIL once it owns the data.
+If other add-ons have dependency graph handlers, offer [Create Groups](docs/TRANSACTIONS.md#creating-groups-with-other-add-ons)
+as a separate action. Capture the new groups and review the weights again. Revert then
+restores the weights and leaves those groups in place.
 
-**Current scope** · Each edit targets one editable single-user mesh with
-one Armature modifier. Evaluated meshes are read-only. You can coordinate
-several edits, guard a shared source and explicitly plan new groups.
-With other dependency-graph handlers installed, use a separate
-[Create Groups action](docs/TRANSACTIONS.md#creating-groups-with-other-add-ons)
-and review again. Weight Revert leaves those groups in place.
-The Windows x64 probe has passed on Blender 4.5.9 LTS and 5.1.2.
-Successful operator undo and checks of inputs outside the contract belong to the host.
+## Performance
 
-| Task | Start here |
-| --- | --- |
-| Build and run the offline Blender probe | [Run the probe](docs/INTEGRATION.md#run-the-probe) |
-| Write a native operation and handle errors | [Integration guide](docs/INTEGRATION.md#embed-baton) · [Rust module](example/src/lib.rs) |
-| Apply or revert several edits together | [Transactions, guards and structural limits](docs/TRANSACTIONS.md) |
-| Interpret topology, units and sparse weights | [Exchange contract](docs/CONTRACT.md) |
-| Ship independent extensions in one process | [Module coexistence](example/COEXISTENCE.md) |
-| Check failure cases and limitations | [Verification](docs/VERIFICATION.md) |
+| Blender on Windows x64 | Apply to three meshes | Peak process commit through recovery |
+| :--- | ---: | ---: |
+| 4.5.9 LTS | 2.02 s | 334 MiB |
+| 5.1.2 | 2.05 s | 446 MiB |
 
-## Choosing a membership reader
+[Three-run medians](docs/PERFORMANCE.md#batch-measurements) with the default BMesh reader,
+one guarded source and three targets of 50,000 vertices each. Apply includes validation,
+writes and readback. The memory measurement also covers Revert and an interrupted Apply.
 
-The default reader uses a temporary BMesh for speed. For meshes with many
-layers, `baton.Adapter(native, low_memory=True)` reads memberships directly.
-Both readers use the same preflight, readback and rollback checks.
-
-| Blender | Added peak commit, BMesh → direct | Checked apply, BMesh → direct |
-| --- | ---: | ---: |
-| 4.5.9 LTS | 470.0 → 120.5 MiB | 1.05 → 1.45 s |
-| 5.1.2 | 476.7 → 122.3 MiB | 1.08 → 1.28 s |
-
-One Windows run per reader on a synthetic 200,000-vertex mesh with two UV
-maps, four attributes and 24 shape keys plus Basis. Memory is process commit
-above the ready scene. See the [memory measurements](docs/MEMORY.md) and
-[repeated timing profiles](docs/PERFORMANCE.md) for methods and limits.
+For meshes with many shape keys or attributes, `baton.Adapter(native, low_memory=True)`
+[reads memberships directly](docs/MEMORY.md#choosing-a-reader) to avoid a temporary BMesh.
 
 ## Project
 
-[Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) ·
-[Release checks](RELEASING.md) · [Security](SECURITY.md)
-
-Baton is licensed under [GPL-3.0-or-later](LICENSE).
-See [credits and dependencies](docs/CREDITS.md) for adapted code and license notices.
+[Verification](docs/VERIFICATION.md) · [Module coexistence](example/COEXISTENCE.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Release checks](RELEASING.md) · [Security](SECURITY.md) · [Credits and licenses](docs/CREDITS.md)

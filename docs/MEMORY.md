@@ -72,7 +72,7 @@ instrumentation. Use [the timing profiles](PERFORMANCE.md) for repeated samples.
   can hide a smaller peak during the test, which the runner flags.
 - The measured build stored an 8-byte optional value per changed destination
   alongside a 24-byte change. This saved 6.08 MiB relative to duplicating
-  all 398,190 changes in the 200k fixture. See the [batch comparison](TRANSACTIONS.md#batch-measurements)
+  all 398,190 changes in the 200k fixture. See the [batch comparison](PERFORMANCE.md#batch-measurements)
   for the newer compact representation. Both readers prepare forward and
   inverse batches before weight mutation.
 - The test compares sparse rows against an independent dense reference and

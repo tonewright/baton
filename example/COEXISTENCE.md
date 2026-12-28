@@ -6,16 +6,20 @@ ID. Use a new native name for an incompatible generation that must coexist.
 Check the product API separately from `EXCHANGE`. Vendor `baton.py` with a
 relative import and create one `baton.Adapter(native)` for that product.
 
-The private Rust copy in each library registers its own frozen `CheckedEdit`
-class. Two adapters can read the same Blender object. Each adapter accepts only
-its own module's edits, even when both use exchange version 1. Keep plans within
+Each native module registers its own `CheckedEdit` and `ReadGuard` types.
+Two adapters can read the same Blender object. Each accepts only its own
+module's edits and guards, even when both use exchange version 1. Keep plans within
 the owning extension. A second consumer writing to the object invalidates any
 outstanding plan whose preconditions no longer hold.
+
+The [automated probe](../tools/transactions.py) installs one ZIP and loads
+a second copy of its native library. It checks that foreign edits and guards
+fail before writes and that nested transactions are rejected.
 
 ## Manual coexistence check
 
 This additional check passed on Windows in Blender 4.5.9 LTS and 5.1.2 with
-two builds of the same Baton revision. The standard test uses only one ZIP.
+two builds of the same Baton revision. This earlier check used two independently packaged ZIPs.
 
 1. Build the ordinary probe. In a temporary copy under `.work`, change
    `tonewright_probe_v1` to `alternate_probe_v2` in the example library name,

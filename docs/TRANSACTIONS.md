@@ -1,5 +1,11 @@
 # Coordinated mesh edits
 
+Use `apply_many` when one operation changes several meshes or depends on
+a source mesh. Calling `apply` in a loop leaves earlier writes in place if
+a later target fails. A batch checks every input before writing and attempts
+to restore started targets on failure. [Check the result](#failure-and-recovery)
+before allowing another write.
+
 ## Compatibility
 
 Use the same revision of the crate and [adapter](../python/baton.py). Keep
@@ -16,19 +22,33 @@ and the default capture dictionary are unchanged. Existing `Edit::new`,
 | Owned read guards and coordinated edits | `baton.COORDINATED_EDITS` and `native.COORDINATED_EDITS` |
 | Optional original vertex selection | `baton.VERTEX_SELECTION` |
 
-Upgrade both sides together. The new adapter rejects the old wheel with
-`version` even though its exchange is compatible. Restart Blender when
-replacing native code. In your add-on's `unregister()` call
-`baton.clear_receipts()` to detach the lazy structural observer. Discard
-plans on file load, undo, redo or reload. Each extension uses its own
-`CheckedEdit` and `ReadGuard` types. Keep checking your product API separately.
+Rebuild the wheel when upgrading from v0.1.0. The adapter rejects a wheel
+missing `GROUP_PLANS` or `COORDINATED_EDITS` with `version`. Restart Blender
+after replacing native code. Check your own module's API separately.
 
-## Caller example
+Call `baton.clear_receipts()` in your extension's `unregister()` to remove
+the handler that tracks group ownership. Discard edits and guards on file
+load, undo, redo or module reload.
+
+## Edit one mesh
+
+Use `adapter.preflight(mesh, edit, "apply")` or `"revert"` to check a plan
+without writing. Optional `selection=evidence` checks the selection at
+preflight only. The check reserves nothing.
+
+`adapter.apply(mesh, edit)` and `adapter.revert(mesh, edit)` check again
+and return `None` on success. Revert requires the exact expected result of
+Apply. The native `check_target` method ignores weights and cannot authorize
+Revert. Use the batch methods even for one mesh if a write depends on
+selection or source guards.
+
+## Edit several meshes
 
 This example uses the [probe's](../example/src/lib.rs) synthetic swap. Supply
 one original source and three distinct original targets in Object Mode.
-A real operation uses the same reviewed source data for computation and
-for the guard. Use the same items and evidence for the later Revert.
+The swap only edits targets. The source illustrates how to reject a change
+to a read dependency. In a transfer, compute the weights from the same
+source snapshot you pass to `adapter.guard`.
 
 ```python
 from . import baton
@@ -38,10 +58,10 @@ adapter = baton.Adapter(native, low_memory=True)
 reviewed = adapter.capture(source, selection=True)
 guards = [(source, adapter.guard(reviewed), reviewed["selection"])]
 items = []
-for mesh in targets:
-    data = adapter.capture(mesh, selection=True)
+for target in targets:
+    data = adapter.capture(target, selection=True)
     edit, _, _ = native.prepare(data)
-    items.append((mesh, edit, data["selection"]))
+    items.append((target, edit, data["selection"]))
 
 try:
     result = adapter.apply_many(items, guards=guards)
@@ -50,8 +70,9 @@ except baton.BatchError as exc:
     print(report.index, report.guard_index, report.cause, report.statuses, report.recovery)
     raise
 
-# At the user's later Revert action, while the review is still valid
-restored = adapter.revert_many(items, guards=guards)
+# Call this from the Revert action while the review is still valid.
+def revert_review():
+    return adapter.revert_many(items, guards=guards)
 ```
 
 - A target is `(object, edit)`. A read dependency is `(object, guard)`.
@@ -64,19 +85,17 @@ restored = adapter.revert_many(items, guards=guards)
   compares scene, object, mesh IDs and vertex count via `evidence.check(ob)`.
   Always pair it with the full revision for topology checks. The extra key
   stays outside exchange 1. Evaluated selection is refused.
-- For one target use `adapter.preflight(ob, edit, "apply")` or `"revert"`
-  with optional `selection=evidence`. This checks without writing and reserves
-  nothing. `adapter.apply(ob, edit)` and `adapter.revert(ob, edit)` return
-  `None` and check again. Use the batch methods even for one target if the
-  write depends on guards or selection.
-- An inverse needs the exact expected after state. `check_target` permits
-  arbitrary weight differences and cannot authorize Revert.
 
 ## Group creation
 
-Rust callers can supply an approved append order. For example, given a
-validated snapshot and a reviewed bone row and name, the following creates
-one group and adds an explicit zero at vertex 0.
+Choose whether Revert should remove the new groups. For reversible additions,
+keep the edit that created them. When other add-ons have dependency graph
+handlers, use [a separate action](#creating-groups-with-other-add-ons).
+
+### Reversible additions
+
+This plan appends one group and assigns an explicit zero at vertex 0.
+The caller supplies the approved bone row and its exact name.
 
 ```rust
 let group = snapshot.groups.len();
@@ -84,11 +103,9 @@ let changes = vec![baton::Change { vertex: 0, group, value: Some(0.0) }];
 let edit = baton::Edit::with_groups(snapshot, vec![(bone_row, name)], changes)?;
 ```
 
-Group indices start at the old palette length. Exact bone names must fit
-63 UTF-8 bytes. No suffixes, remapping or implicit creation are accepted.
-The caller selects eligible bones. `Edit::new` remains strict. An empty
-change vector supports a separate create-only action. Recapture and repeat
-review after such an action. Wrap the plan as `CheckedEdit(edit)` as usual.
+Group indices start at the old group count. Names must fit 63 UTF-8 bytes.
+Baton rejects duplicates, suffixes and remapping. Wrap the plan as
+`CheckedEdit(edit)`. Use `Edit::new` for existing groups only.
 
 The adapter verifies the actual appended indices, names and original state
 before weight writes. Removal proceeds in reverse after restoring weights.
@@ -97,24 +114,24 @@ the active group when the starting palette is empty. If a new group is active
 and original groups exist, select an original group before attempting Revert.
 
 **Ownership limit.** Blender can recycle a group address immediately, even
-inside one dependency-graph callback. Reversible group plans refuse with `ownership`
-while foreign dependency-graph pre/post handlers are registered. Weight-only
+inside one dependency-graph callback. Baton returns `ownership` for reversible additions
+while another add-on has registered a dependency graph pre- or post-handler. Weight-only
 edits remain available. Never disable another extension's handlers to force a
 write. Use the separate action below when handlers are present.
 
-For delayed structural Revert keep the exact live edit. The adapter holds
-a weak-keyed receipt of the verified group addresses and session IDs. An
-observed object or mesh update outside the transaction expires the receipt,
-even if the new snapshot looks identical. Blender can tag unrelated objects
-during group creation. Prefer one coordinated transaction. Inside it, group
-addresses, order and full state are rechecked directly. This is a conservative
-session check for cooperating extensions. There is no permanent group UID.
+Blender gives vertex groups no permanent ID. The adapter records group
+addresses and session IDs against the exact edit object. An observed update
+to the object or mesh outside the transaction invalidates this record,
+even if the snapshot still matches. Blender can flag unrelated objects
+during group creation, so include all related targets in one batch.
 
 ### Creating groups with other add-ons
 
 Offer **Create Groups** as an explicit user action with its own Blender undo
 boundary. Build each plan using `Edit::with_groups(snapshot, approved, vec![])`.
-In the probe, the last argument to `native.append` disables weight changes.
+Use the adapter and guards from the batch example. Choose a `mesh` missing
+the group for the approved `bone_row` and `name`. The probe's final argument
+to `native.append` disables weight changes.
 
 ```python
 data = adapter.capture(mesh, selection=True)
@@ -139,19 +156,19 @@ these weights leave the new groups in place.
 
 ## Failure and recovery
 
-All payloads, targets and guards are checked before the first write.
-Repeated objects or mesh data across inputs raise `alias`. Shared read-only
-armatures are fine. Nested writes raise `nested` on the main thread.
-After each graph refresh, the adapter rechecks sources and the next target
-without another refresh between them. It verifies each result and then the
-entire batch. `guard_type` and `edit_type` reject foreign modules.
+Baton checks all targets and guards before writing. Repeated objects or
+mesh data raise `alias`. Targets can share a read-only armature. Edits and
+guards from another native module raise `edit_type` or `guard_type`.
+Before each write, Baton checks the sources and current target. It verifies
+each result and the final batch.
 
 On success the batch returns `BatchResult` with code `ok`. A transaction
 failure raises `BatchError`, a `ValueError(code, detail)` with `.result`.
 The result includes the zero-based target `index` when applicable, optional
 `guard_index`, original `cause` as a code and detail, and any recovery
-failures as `(target_index, code, detail)`. Thread and nesting refusals
-occur before a transaction starts and raise plain `ValueError`.
+failures as `(target_index, code, detail)`. A failed graph refresh during
+inspection of group creation has no target index (`None`). Off-thread calls
+(`thread`) and nested writes (`nested`) raise plain `ValueError` before the batch starts.
 
 | Per-target status | Meaning |
 | --- | --- |
@@ -162,93 +179,22 @@ occur before a transaction starts and raise plain `ValueError`.
 | `conflicted` | A previously verified item changed. Inspect it before retrying. |
 | `unknown` | Attribution, access or recovery failed. Partial changes may remain. |
 
-For Apply and Revert, recovery starts with the interrupted item. A journal
-records completed RNA writes, including packed column prefixes. Rust compares
-the observed rows with the original and the journaled changes in a single
-pass without cloning the snapshot or building another edit. A partially
-executed Blender call can leave an unprovable state. Completed targets
-unwind in reverse only after a full endpoint check. Recovery continues past
-conflicts and rechecks restored items at the end. `rolled_back` requires verification of every started
-target. On `rollback_failed` stop and inspect the scene. The adapter never
-writes sources or restores selections. Keep the host's undo boundary and
-review lifecycle separate.
+For Apply and Revert, recovery starts with the interrupted target. Baton
+compares its state with the original snapshot and the journal of completed
+writes. If a Blender call stopped partway through and the journal cannot
+explain the result, Baton leaves that target alone. It then works backwards
+through completed targets, checking each before restoring it.
 
-These checks observe exchanged state at synchronous boundaries. There is
-no scene lock, isolation from arbitrary native writers, or crash recovery.
-Identical intermediate states cannot identify who wrote a value. Guard
-pose, policies, external data and other dependencies outside exchange 1
-in the host. See the [synthetic tests](../tools/transactions.py).
+- `rolled_back` means Baton verified the entry state of every started target.
+- `rollback_failed` means at least one target could not be restored or
+  verified. Stop and inspect the scene. Check `result.recovery` for details.
+- `creation_failed` applies only to [Create Groups](#creating-groups-with-other-add-ons).
+  The adapter inspects the additions and leaves them in place.
 
-## Batch measurements
+Baton never writes to sources or restores selections. It checks the fields
+in [exchange 1](CONTRACT.md) at each boundary. Identical values cannot tell
+you who wrote them. Your extension must guard other inputs such as pose
+and external data. There is no scene lock or crash recovery.
 
-Run `python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51`
-after [building the probe](INTEGRATION.md#run-the-probe). Each combination
-gets a fresh offline Blender process on Windows x64. The fixture has one
-source and three targets sharing a rig. Each connected grid has 50,000
-vertices, four existing groups and varied sparse weights. The test retains
-an owned read guard, three native edits and original selection evidence.
-It applies the swap, reverts it, then interrupts a second application
-inside the third target. Independent dense rows are checked after recovery.
-
-The batch now takes 14 full captures during Apply, down from 17. Preflight
-checks the first target last, immediately after its guards. The final pass
-includes the last target's just-completed readback. With foreign graph
-handlers, an extra refresh and last-target check bring the count to 15.
-Each later target still gets a fresh source and target check before writing.
-Revert uses the same checks. For the reverse recovery pass, the first target
-is restored last and verified after all possible recovery writes.
-
-On x64 each of these three edits has 99,546 destinations. Previously, beyond
-the original snapshot, each needed a 24-byte change and an 8-byte optional
-weight per destination, plus a second weight table with 168,211 memberships
-and 50,001 offsets. The new representation uses 16 bytes per destination
-including both optional values. Across all targets that is **4.56 MiB instead
-of 13.54 MiB** of element storage, excluding spare capacity and allocator
-overhead. This calculation excludes unchanged snapshot data, batch payloads
-and Blender allocations.
-
-These are single observations in milliseconds for the compact implementation.
-Capture spans four meshes. Prepare covers the three native calls.
-Apply includes payload generation, preflight, guard checks, graph updates,
-writes, immediate readback and final verification. The two verification
-columns are subsets of Apply and cover target checks only. Readback covers
-three targets. Final covers the two earlier targets. Recovery times
-the reverse unwind and its checks, excluding work before the injected failure.
-
-| Blender | Reader | Capture | Prepare | Apply | Readback | Final | Revert | Recovery |
-| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 4.5.9 | BMesh | 424.6 | 29.3 | 1910.2 | 319.1 | 207.7 | 1859.3 | 1230.5 |
-| 4.5.9 | Direct | 823.7 | 31.4 | 3737.4 | 694.4 | 495.6 | 4075.1 | 2127.9 |
-| 5.1.2 | BMesh | 457.2 | 31.9 | 2045.0 | 341.6 | 227.7 | 1988.7 | 1229.2 |
-| 5.1.2 | Direct | 895.3 | 31.8 | 3542.4 | 669.0 | 450.0 | 3392.0 | 2067.8 |
-
-For a paired comparison, both ZIPs used the same fixture and probe setup
-from the earlier implementation with the updated timing and capture counters.
-The earlier implementation retained both weight tables and repeated the
-first prewrite check and last readback. Main-thread CPU time excludes time waiting to run
-and work on other threads. Windows [process counters](MEMORY.md) include
-Blender, dense reference data and retained allocator pages. Peak commit
-includes everything since process start through the interrupted transaction
-and verified recovery. BMesh results below are medians of three runs per
-build in fresh processes, with the build order reversed for the middle
-pair. Direct results are one run per build. All pairs used the same reader
-and no foreign handlers. Arrows show earlier → compact.
-
-| Blender | Reader | Apply elapsed ms | Apply CPU ms | Revert CPU ms | Recovery CPU ms |
-| --- | --- | ---: | ---: | ---: | ---: |
-| 4.5.9 | BMesh | 2496.3 → 2016.7 | 2296.9 → 1921.9 | 2234.4 → 1921.9 | 1359.4 → 1281.2 |
-| 4.5.9 | Direct | 3866.7 → 3737.4 | 3562.5 → 3562.5 | 3703.1 → 3593.8 | 2109.4 → 2062.5 |
-| 5.1.2 | BMesh | 2258.1 → 2045.0 | 2218.8 → 2015.6 | 1968.8 → 1984.4 | 1343.8 → 1265.6 |
-| 5.1.2 | Direct | 4098.5 → 3542.4 | 4015.6 → 3515.6 | 3687.5 → 3359.4 | 2156.2 → 2000.0 |
-
-| Blender | Reader | Peak commit through Apply (MiB) | Peak commit through recovery (MiB) | Peak working set (MiB) |
-| --- | --- | ---: | ---: | ---: |
-| 4.5.9 | BMesh | 343.5 → 334.3 | 352.2 → 334.3 | 350.2 → 335.9 |
-| 4.5.9 | Direct | 348.0 → 337.9 | 359.1 → 346.1 | 342.3 → 332.9 |
-| 5.1.2 | BMesh | 452.2 → 442.3 | 464.2 → 446.4 | 367.6 → 352.7 |
-| 5.1.2 | Direct | 436.6 → 424.3 | 451.9 → 428.2 | 360.7 → 339.9 |
-
-The reduction in retained edit data and number of captures is deterministic.
-Elapsed time and process peaks vary with system load, allocator reuse and
-other scene data. No timing threshold is enforced. Host undo, review history,
-structural additions and external handlers are outside these measurements.
+See the [synthetic tests](../tools/transactions.py) and
+[batch measurements](PERFORMANCE.md#batch-measurements).
