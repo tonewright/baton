@@ -411,6 +411,7 @@ for low in (False, True):
     transactions["structure"](adapter, fixture, rig, weights, refused)
     transactions["batch"](adapter, fixture, rig, weights, other)
     transactions["grouped_batch"](adapter, fixture, rig, weights)
+    transactions["provision"](adapter, fixture, rig, weights)
     transactions["selection"](adapter, fixture, rig, weights, refused)
 if "--memory" in sys.argv:
     scripts = Path(__file__).parent

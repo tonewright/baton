@@ -11,6 +11,7 @@ and the default capture dictionary are unchanged. Existing `Edit::new`,
 | Capability at version 1 | Where to check |
 | --- | --- |
 | Exact preflight and inverse | `baton.CHECKED_INVERSE` |
+| Separate Create Groups action | `baton.CREATE_GROUPS` |
 | Explicit group additions | `baton.GROUP_PLANS` and `native.GROUP_PLANS` |
 | Owned read guards and coordinated edits | `baton.COORDINATED_EDITS` and `native.COORDINATED_EDITS` |
 | Optional original vertex selection | `baton.VERTEX_SELECTION` |
@@ -96,10 +97,10 @@ the active group when the starting palette is empty. If a new group is active
 and original groups exist, select an original group before attempting Revert.
 
 **Ownership limit.** Blender can recycle a group address immediately, even
-inside one dependency-graph callback. Structural plans refuse with `ownership`
+inside one dependency-graph callback. Reversible group plans refuse with `ownership`
 while foreign dependency-graph pre/post handlers are registered. Weight-only
 edits remain available. Never disable another extension's handlers to force a
-write. A host may instead offer manual group creation followed by fresh review.
+write. Use the separate action below when handlers are present.
 
 For delayed structural Revert keep the exact live edit. The adapter holds
 a weak-keyed receipt of the verified group addresses and session IDs. An
@@ -108,6 +109,33 @@ even if the new snapshot looks identical. Blender can tag unrelated objects
 during group creation. Prefer one coordinated transaction. Inside it, group
 addresses, order and full state are rechecked directly. This is a conservative
 session check for cooperating extensions. There is no permanent group UID.
+
+### Creating groups with other add-ons
+
+Offer **Create Groups** as an explicit user action with its own Blender undo
+boundary. Build each plan using `Edit::with_groups(snapshot, approved, vec![])`.
+In the probe, the last argument to `native.append` disables weight changes.
+
+```python
+data = adapter.capture(mesh, selection=True)
+plan = native.append(data, [(bone_row, name)], False)
+adapter.preflight(mesh, plan, "create_groups", selection=data["selection"])
+created = adapter.create_groups([(mesh, plan, data["selection"])], guards=guards)
+```
+
+Every item needs at least one approved addition and **no** weight changes
+(`group_plan`). Include only meshes missing groups. The same guard, selection,
+identity and full revision checks apply. No handlers are disabled. The adapter
+checks the resulting palette and empty memberships but never issues a receipt
+or deletes a group, even after a failure. A handler can replace a group with
+an indistinguishable one. Success describes the resulting state only.
+
+On `creation_failed`, stop and inspect the scene. The result reports verified
+`created` items, `unknown` items (possibly partial) and `untouched` items.
+Use host undo if needed. Never automatically retry a rejected reversible
+edit through this API. Discard the old review, recapture the actual groups
+and rebuild guards and weight plans with `Edit::new`. Apply and Revert of
+these weights leave the new groups in place.
 
 ## Failure and recovery
 
@@ -128,12 +156,13 @@ occur before a transaction starts and raise plain `ValueError`.
 | Per-target status | Meaning |
 | --- | --- |
 | `untouched` | Baton did not start writing this item. External changes may exist. |
+| `created` | Verified empty additions from the separate Create Groups action. |
 | `applied` | Verified forward result. |
 | `restored` | Verified Revert or verified return to transaction entry during recovery. |
 | `conflicted` | A previously verified item changed. Inspect it before retrying. |
 | `unknown` | Attribution, access or recovery failed. Partial changes may remain. |
 
-Recovery starts with the interrupted item. A journal records completed RNA
+For Apply and Revert, recovery starts with the interrupted item. A journal records completed RNA
 writes, including packed column prefixes. Rust reconstructs the exact allowed
 intermediate weights on failure. A partially executed Blender call can leave
 an unprovable state. Completed targets unwind in reverse only after a full

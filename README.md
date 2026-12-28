@@ -51,7 +51,9 @@ release the GIL once it owns the data.
 **Current scope** · Each edit targets one editable single-user mesh with
 one Armature modifier. Evaluated meshes are read-only. You can coordinate
 several edits, guard a shared source and explicitly plan new groups.
-Group creation and removal require an unbroken record of group ownership.
+With other dependency-graph handlers installed, use a separate
+[Create Groups action](docs/TRANSACTIONS.md#creating-groups-with-other-add-ons)
+and review again. Weight Revert leaves those groups in place.
 The Windows x64 probe has passed on Blender 4.5.9 LTS and 5.1.2.
 Successful operator undo and checks of inputs outside the contract belong to the host.
 

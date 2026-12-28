@@ -377,3 +377,98 @@ def profile(rig, large, counters, case):
     print("Batch", case, "ms", {k:round(v,1) for k,v in times.items()},
           "MiB ready/previous peak/apply peak/end peak/peak WS",
           [round(v/2**20,1) for v in mib], flush=True)
+
+def provision(adapter, fixture, rig, weights):
+    """Use a separate append-only action when handlers prevent ownership."""
+    def missing():
+        m = fixture(rig)
+        m.vertex_groups.remove(m.vertex_groups["tip"])
+        m.vertex_groups.active_index = 0
+        m.vertex_groups["mask"].lock_weight = True
+        return m
+
+    def plan(m, paint=False):
+        data = adapter.capture(m, selection=True)
+        return m, native.append(data, [(2, "tip")], paint), data["selection"]
+
+    meshes = [missing() for _ in range(3)]
+    before = [weights(m) for m in meshes]
+    items = [plan(m) for m in meshes]
+    source = fixture(rig)
+    guards = [(source, adapter.guard(adapter.capture(source)))]
+    events = []
+    handlers = bpy.app.handlers
+
+    def observe(scene, depsgraph):
+        events.append(True)
+
+    handlers.depsgraph_update_pre.append(observe)
+    handlers.depsgraph_update_post.append(observe)
+    try:
+        failure("ownership", adapter.apply_many, items)
+        failure("group_plan", adapter.create_groups, items[:2] + [plan(meshes[2], True)])
+        failure("alias", adapter.create_groups, [items[0], items[0]])
+        meshes[2].vertex_groups["mask"].lock_weight = False
+        failure("stale", adapter.create_groups, items)
+        assert all("tip" not in m.vertex_groups for m in meshes)
+        meshes[2].vertex_groups["mask"].lock_weight = True
+        adapter.preflight(items[0][0], items[0][1], "create_groups")
+        assert all("tip" not in m.vertex_groups for m in meshes)
+        with patch.object(baton, "_write") as writer:
+            result = adapter.create_groups(items, guards=guards)
+            writer.assert_not_called()
+        assert result.statuses == ("created",)*3 and events
+        assert [weights(m) for m in meshes] == before
+        failure("stale", adapter.create_groups, items)
+        # Re-review the actual new palette and apply a separate weight edit.
+        fresh = [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
+        adapter.apply_many(fresh, guards=guards)
+        adapter.revert_many(fresh, guards=guards)
+        assert [weights(m) for m in meshes] == before
+        for m in meshes:
+            assert m.vertex_groups.active_index == 0
+            assert m.vertex_groups["mask"].lock_weight
+            assert m.vertex_groups["tip"].index == 3
+    finally:
+        handlers.depsgraph_update_pre.remove(observe)
+        handlers.depsgraph_update_post.remove(observe)
+    failure("stale", adapter.revert_many, items)
+
+    for replace in (False, True):
+        targets = [missing() for _ in range(3)]
+        plans = [plan(m) for m in targets]
+        groups = targets[1].vertex_groups
+        triggered = []
+
+        def interfere(scene, depsgraph):
+            if "tip" not in groups or triggered:
+                return
+            triggered.append(True)
+            if replace:
+                groups.remove(groups["tip"])
+                groups.new(name="tip")
+                groups.active_index = 0
+            else:
+                groups["tip"].name = "external"
+
+        handlers.depsgraph_update_post.append(interfere)
+        try:
+            if replace:
+                # The requested state may be identical. No deletion right
+                # is issued even when a replacement is indistinguishable.
+                try:
+                    adapter.create_groups(plans)
+                except baton.BatchError as exc:
+                    assert exc.result.code == "creation_failed"
+                assert "tip" in groups
+            else:
+                r = failure("creation_failed", adapter.create_groups, plans)
+                assert r.index == 1 and r.statuses == ("created","unknown","untouched"), r
+                assert "external" in groups
+            assert triggered and "tip" in targets[0].vertex_groups
+        finally:
+            handlers.depsgraph_update_post.remove(interfere)
+        failure("stale", adapter.revert, targets[0], plans[0][1])
+        if replace:
+            failure("stale", adapter.revert, targets[1], plans[1][1])
+            assert "tip" in groups

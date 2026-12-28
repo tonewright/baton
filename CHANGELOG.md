@@ -6,6 +6,8 @@
   read guards. Failures report individual target states and recovery details.
 - Added explicit append-only group plans and optional original vertex selection
   evidence. See [transaction limits and migration](docs/TRANSACTIONS.md).
+- Added an explicit Create Groups action for sessions with other add-ons'
+  dependency-graph handlers. It never removes groups and requires fresh review.
 
 ## 0.1.0 — 2026-12-26
 

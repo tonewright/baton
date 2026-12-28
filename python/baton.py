@@ -14,6 +14,7 @@ import numpy as np
 CONTRACT = 1
 CHECKED_INVERSE = 1
 GROUP_PLANS = 1
+CREATE_GROUPS = 1
 COORDINATED_EDITS = 1
 VERTEX_SELECTION = 1
 
@@ -250,8 +251,8 @@ class Adapter:
         _main()
         if type(edit) is not self._edit_type:
             raise ValueError("edit_type", "prepare the edit with this extension's native module")
-        if direction not in ("apply", "revert"):
-            raise ValueError("direction", "choose apply or revert")
+        if direction not in ("apply", "revert", "create_groups"):
+            raise ValueError("direction", "choose apply, revert or create_groups")
         return direction == "revert"
 
     def preflight(self, ob, edit, direction="apply", *, selection=None):
@@ -279,6 +280,14 @@ class Adapter:
         """Check every after state before restoring the targets in the given order."""
         return _run(self, items, guards, "revert")
 
+    def create_groups(self, items, *, guards=()):
+        """Append approved empty groups permanently, then require a fresh review.
+
+        This separate action never removes a group, even after a failure.
+        Use a host undo boundary and inspect BatchError.result on interruption.
+        """
+        return _run(self, items, guards, "create_groups")
+
 
 class BatchResult(NamedTuple):
     """Statuses in input order. Index is zero-based, cause is (code, detail)."""
@@ -299,6 +308,8 @@ class BatchError(ValueError):
             detail = f"inspect targets before continuing ({detail}, {result.recovery})"
         elif result.code == "rolled_back":
             detail = f"original state restored after {detail}"
+        elif result.code == "creation_failed":
+            detail = f"inspect group additions before continuing ({detail})"
         super().__init__(result.code, detail)
 
 
@@ -357,15 +368,19 @@ def _append(groups, name):
 
 
 class _Step:
-    def __init__(self, adapter, ob, edit, undo, selection):
+    def __init__(self, adapter, ob, edit, direction, selection):
+        self.undo = adapter._plan(edit, direction)
+        self.create_only = direction == "create_groups"
         self.selection = selection
-        self.ob, self.edit, self.undo = ob, edit, undo
+        self.ob, self.edit = ob, edit
         self.low = adapter._low_memory
         self.names = edit.additions()
         batches = getattr(edit, "packed", edit.batches)
-        self.forward, self.inverse = batches(undo), batches(not undo)
+        self.forward, self.inverse = batches(self.undo), batches(not self.undo)
+        if self.create_only and (not self.names or self.forward or self.inverse):
+            raise ValueError("group_plan", "approve only missing groups with no weight changes")
         self.written = []
-        self.phase = "groups" if self.names and not undo else "weights"
+        self.phase = "groups" if self.names and not self.undo else "weights"
 
     def read(self):
         return capture(self.ob, low_memory=self.low, _writing=True, _refresh=False)
@@ -387,17 +402,18 @@ class _Step:
     def ownership(self, after):
         if not self.names:
             return
-        _require_ownership()
+        if not self.create_only:
+            _require_ownership()
         if _pointers(self.ob) != self.addresses:
             raise ValueError("stale", "group identity changed")
-        if after and (_invalidate not in bpy.app.handlers.depsgraph_update_post
+        if after and not self.create_only and (_invalidate not in bpy.app.handlers.depsgraph_update_post
                       or _receipts.get(self.edit) != (self.ids, self.addresses)):
             raise ValueError("stale", "group ownership expired, inspect the target")
         if self.base and self.ob.vertex_groups.active_index != self.active:
             raise ValueError("stale", "active group changed")
 
     def remember(self, after):
-        if not self.names:
+        if not self.names or self.create_only:
             return
         if after:
             handlers = bpy.app.handlers.depsgraph_update_post
@@ -408,6 +424,8 @@ class _Step:
             _receipts.pop(self.edit, None)
 
     def resize(self, after):
+        if self.create_only and not after:
+            raise ValueError("ownership", "permanent additions cannot be removed by this action")
         groups = self.ob.vertex_groups
         goal = len(self.names) if after else 0
         while self.count != goal:
@@ -433,6 +451,10 @@ class _Step:
 
     def write(self):
         global _journal
+        if self.create_only:
+            _receipts.pop(self.edit, None)
+            self.resize(True)
+            return
         if self.names:
             _require_ownership()
         if self.names and not self.undo:
@@ -511,6 +533,25 @@ def _recover(steps, statuses, started, completed):
     return tuple(errors)
 
 
+def _inspect_additions(steps, statuses, started):
+    """Only observe. An exposed group has no reliable identity across callbacks."""
+    errors = []
+    try:
+        bpy.context.view_layer.update()
+    except BaseException as exc:
+        statuses[:started] = ["unknown"] * started
+        return ((None, *_diagnostic(exc)),)
+    for i in range(started):
+        step = steps[i]
+        try:
+            step.verify(True)
+            statuses[i] = "created"
+        except BaseException as exc:
+            statuses[i] = "unknown"
+            errors.append((i, *_diagnostic(exc)))
+    return tuple(errors)
+
+
 def _unique(seen, ob):
     try:
         _original(ob, "MESH", check_layer=False)
@@ -560,7 +601,7 @@ def _transaction(adapter, items, guards, direction, dry):
             raise ValueError("empty", "choose at least one target")
         for index, item in enumerate(items):
             ob, edit, selection = _item(*item)
-            steps.append(_Step(adapter, ob, edit, adapter._plan(edit, direction), selection))
+            steps.append(_Step(adapter, ob, edit, direction, selection))
         guards = tuple(_item(*item) for item in guards)
         # Flush graph callbacks once per boundary. No further graph update
         # between checking dependencies and touching the current target.
@@ -576,7 +617,7 @@ def _transaction(adapter, items, guards, direction, dry):
             step.begin()
         if dry:
             return
-        _in_flight.update(step.edit for step in steps if step.names)
+        _in_flight.update(step.edit for step in steps if step.names and not step.create_only)
         for index, step in enumerate(steps):
             if len(steps) > 1 or guards:
                 bpy.context.view_layer.update()
@@ -587,7 +628,7 @@ def _transaction(adapter, items, guards, direction, dry):
             bpy.context.view_layer.update()
             step.verify(not step.undo, initial=True, reviewed=True)
             completed += 1
-            statuses[index] = "restored" if step.undo else "applied"
+            statuses[index] = "created" if step.create_only else "restored" if step.undo else "applied"
         if len(steps) > 1 or guards:
             bpy.context.view_layer.update()
             sources()
@@ -596,6 +637,10 @@ def _transaction(adapter, items, guards, direction, dry):
         return BatchResult("ok", tuple(statuses))
     except BaseException as exc:
         cause = _diagnostic(exc)
-        errors = _recover(steps, statuses, started, completed)
-        code = ("rollback_failed" if errors else "rolled_back") if started else cause[0]
+        if started and direction == "create_groups":
+            errors = _inspect_additions(steps, statuses, started)
+            code = "creation_failed"
+        else:
+            errors = _recover(steps, statuses, started, completed)
+            code = ("rollback_failed" if errors else "rolled_back") if started else cause[0]
         raise BatchError(BatchResult(code, tuple(statuses), index, cause, guard_index, errors)) from exc
