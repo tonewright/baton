@@ -163,3 +163,57 @@ fn append_only_plans_check_both_palettes_and_preserve_zero() {
     assert!(edit.check_prefix(&current, 1).is_err());
     assert_eq!(edit.batches(true).next(), Some((3, None, vec![0])));
 }
+
+#[test]
+fn streamed_checks_reject_malformed_rows_and_bad_journals() {
+    let before = snapshot(&[row(1), row(2)]);
+    let edit = Edit::new(
+        before.clone(),
+        vec![Change {
+            vertex: 0,
+            group: 0,
+            value: Some(-0.0),
+        }],
+    )
+    .unwrap();
+    let mut after = before;
+    after.weights.values[0] = -0.0;
+    edit.check(&after, true).unwrap();
+    let value = edit.batches(false).next().unwrap().1.unwrap();
+    assert_eq!(value.to_bits(), (-0.0f32).to_bits());
+    for bad in [
+        vec![(0, 0), (0, 0)],
+        vec![(0, -1)],
+        vec![(usize::MAX, 0)],
+        vec![(0, 1)],
+    ] {
+        assert_eq!(
+            edit.check_progress(&after, false, &bad).unwrap_err().0,
+            "progress"
+        );
+    }
+    let reject = |state: &Snapshot| {
+        assert!(edit.check(state, true).is_err());
+        assert!(edit.check_progress(state, false, &[(0, 0)]).is_err());
+    };
+    for offsets in [
+        vec![],
+        vec![1, 2, 4],
+        vec![0, -1, 4],
+        vec![0, 3, 4],
+        vec![0, 2, i32::MAX],
+    ] {
+        let mut bad = after.clone();
+        bad.weights.offsets = offsets;
+        reject(&bad);
+    }
+    let mut bad = after.clone();
+    bad.weights.groups.push(3);
+    reject(&bad);
+    bad.weights.values.push(0.);
+    reject(&bad);
+    after.weights.values.pop();
+    reject(&after);
+    after.weights.groups.pop();
+    reject(&after);
+}

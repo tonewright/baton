@@ -11,16 +11,37 @@ pub struct Change {
     pub value: Option<f32>,
 }
 
-/// A checked plan retaining the original state, expected weights and inverse.
+// A zero key means absent. Shifting the bits of a validated finite weight
+// leaves both signed zeros distinct and keeps removals first in batch order.
+// Only NaNs could overflow, and neither input accepts them.
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct WeightKey(u32);
+
+impl WeightKey {
+    fn new(value: Option<f32>) -> Self {
+        Self(value.map_or(0, |w| w.to_bits() + 1))
+    }
+
+    fn value(self) -> Option<f32> {
+        self.0.checked_sub(1).map(f32::from_bits)
+    }
+}
+
+#[derive(Debug)]
+struct Delta {
+    vertex: i32,
+    group: i32,
+    before: WeightKey,
+    after: WeightKey,
+}
+
+/// A checked plan retaining the original state and reversible sparse changes.
 #[derive(Debug)]
 pub struct Edit {
     // Store one palette. Only its prefix existed before the edit.
     original_groups: usize,
     before: Snapshot,
-    after: Weights,
-    changes: Vec<Change>,
-    // Same order and destinations as changes. None restores absence.
-    previous: Vec<Option<f32>>,
+    changes: Vec<Delta>,
 }
 
 impl Edit {
@@ -67,7 +88,11 @@ impl Edit {
             });
         }
         changes.sort_unstable_by_key(|c| (c.vertex, c.group));
+        let old = &before.weights;
+        let mut count = old.groups.len();
+        let mut deltas = Vec::with_capacity(changes.len());
         let mut last = None;
+        let mut k = 0;
         for c in &changes {
             let key = (c.vertex, c.group);
             if Some(key) == last {
@@ -76,7 +101,6 @@ impl Edit {
                     format!("duplicate vertex/group {key:?}"),
                 ));
             }
-            last = Some(key);
             if c.vertex >= before.positions.len() || c.group >= before.groups.len() {
                 return Err(Error("edit_index", format!("invalid vertex/group {key:?}")));
             }
@@ -90,55 +114,33 @@ impl Edit {
             if let Some(w) = c.value {
                 check_weight(c.vertex, c.group, w)?;
             }
-        }
 
-        let old = &before.weights;
-        let mut after = Weights {
-            offsets: Vec::with_capacity(old.offsets.len()),
-            groups: Vec::with_capacity(old.groups.len()),
-            values: Vec::with_capacity(old.values.len()),
-        };
-        after.offsets.push(0);
-        let mut previous = Vec::with_capacity(changes.len());
-        let mut pending = changes.iter().peekable();
-        // Merge two ordered streams. Untouched rows pass through exactly.
-        for (v, pair) in old.offsets.windows(2).enumerate() {
-            let mut k = pair[0] as usize;
-            let end = pair[1] as usize;
-            while let Some(&&c) = pending.peek().filter(|c| c.vertex == v) {
-                pending.next();
-                let g = i32::try_from(c.group)
-                    .map_err(|_| Error("edit_index", "group exceeds i32".into()))?;
-                while k < end && old.groups[k] < g {
-                    after.groups.push(old.groups[k]);
-                    after.values.push(old.values[k]);
-                    k += 1;
-                }
-                let original = if k < end && old.groups[k] == g {
-                    k += 1;
-                    Some(old.values[k - 1])
-                } else {
-                    None
-                };
-                previous.push(original);
-                if let Some(w) = c.value {
-                    after.groups.push(g);
-                    after.values.push(w);
-                }
+            let group = i32::try_from(c.group)
+                .map_err(|_| Error("edit_index", "group exceeds i32".into()))?;
+            if last.is_none_or(|(vertex, _)| vertex != c.vertex) {
+                k = old.offsets[c.vertex] as usize;
             }
-            after.groups.extend_from_slice(&old.groups[k..end]);
-            after.values.extend_from_slice(&old.values[k..end]);
-            after.offsets.push(
-                i32::try_from(after.groups.len())
-                    .map_err(|_| Error("shape", "too many memberships".into()))?,
-            );
+            last = Some(key);
+            let end = old.offsets[c.vertex + 1] as usize;
+            while k < end && old.groups[k] < group {
+                k += 1;
+            }
+            let previous = (k < end && old.groups[k] == group).then(|| old.values[k]);
+            count = count - usize::from(previous.is_some()) + usize::from(c.value.is_some());
+            deltas.push(Delta {
+                vertex: c.vertex as i32,
+                group,
+                before: WeightKey::new(previous),
+                after: WeightKey::new(c.value),
+            });
+        }
+        if count > i32::MAX as usize {
+            return Err(Error("shape", "too many memberships".into()));
         }
         Ok(Self {
             original_groups,
             before,
-            after,
-            changes,
-            previous,
+            changes: deltas,
         })
     }
 
@@ -146,16 +148,67 @@ impl Edit {
     /// or the original state (before writing and after recovery).
     pub fn check(&self, current: &Snapshot, after: bool) -> Result<()> {
         self.check_structure(current, if after { self.additions().len() } else { 0 })?;
-        let w = if after {
-            &self.after
-        } else {
-            &self.before.weights
-        };
-        if current.weights != *w {
-            return Err(Error(
-                "stale",
-                "memberships or weights changed, capture again".into(),
-            ));
+        if after && !self.changes.is_empty() {
+            return self.check_weights(&current.weights, |_| true);
+        }
+        if current.weights != self.before.weights {
+            return Err(Self::stale_weights());
+        }
+        Ok(())
+    }
+
+    fn stale_weights() -> Error {
+        Error(
+            "stale",
+            "memberships or weights changed, capture again".into(),
+        )
+    }
+
+    // Merge the original rows and selected deltas directly against the
+    // observed stream. Only the validated original supplies slice indices.
+    fn check_weights(&self, current: &Weights, applied: impl Fn(usize) -> bool) -> Result<()> {
+        let old = &self.before.weights;
+        if current.offsets.len() != old.offsets.len()
+            || current.offsets[0] != 0
+            || current.groups.len() != current.values.len()
+        {
+            return Err(Self::stale_weights());
+        }
+        let mut observed = current
+            .groups
+            .iter()
+            .copied()
+            .zip(current.values.iter().copied());
+        let mut pending = self.changes.iter().enumerate().peekable();
+        for (vertex, span) in old.offsets.windows(2).enumerate() {
+            let mut k = span[0] as usize;
+            let end = span[1] as usize;
+            while let Some((i, c)) = pending.next_if(|(_, c)| c.vertex as usize == vertex) {
+                while k < end && old.groups[k] < c.group {
+                    if observed.next() != Some((old.groups[k], old.values[k])) {
+                        return Err(Self::stale_weights());
+                    }
+                    k += 1;
+                }
+                k += usize::from(c.before.value().is_some());
+                let expected = if applied(i) { c.after } else { c.before };
+                if let Some(weight) = expected.value()
+                    && observed.next() != Some((c.group, weight))
+                {
+                    return Err(Self::stale_weights());
+                }
+            }
+            for j in k..end {
+                if observed.next() != Some((old.groups[j], old.values[j])) {
+                    return Err(Self::stale_weights());
+                }
+            }
+            if current.offsets[vertex + 1] as usize != current.groups.len() - observed.len() {
+                return Err(Self::stale_weights());
+            }
+        }
+        if observed.len() != 0 {
+            return Err(Self::stale_weights());
         }
         Ok(())
     }
@@ -191,26 +244,28 @@ impl Edit {
         undo: bool,
         written: &[(usize, i32)],
     ) -> Result<()> {
+        self.check_progress_iter(current, undo, written.iter().copied())
+    }
+
+    pub(crate) fn check_progress_iter(
+        &self,
+        current: &Snapshot,
+        undo: bool,
+        written: impl Iterator<Item = (usize, i32)>,
+    ) -> Result<()> {
         self.check_structure(current, self.additions().len())?;
         let mut done = vec![false; self.changes.len()];
-        for &(group, vertex) in written {
+        for (group, vertex) in written {
             let i = self
                 .changes
-                .binary_search_by_key(&(vertex as usize, group), |c| (c.vertex, c.group))
+                .binary_search_by_key(&(vertex, group), |c| (c.vertex, c.group as usize))
                 .map_err(|_| Error("progress", "unplanned destination".into()))?;
             if std::mem::replace(&mut done[i], true) {
                 return Err(Error("progress", "repeated destination".into()));
             }
         }
-        // Reconstruct only on failure. An inverse starts at the after state.
-        let changes = self
-            .changes
-            .iter()
-            .copied()
-            .zip(done)
-            .filter_map(|(c, applied)| (applied != undo).then_some(c))
-            .collect();
-        Self::new(self.before.clone(), changes)?.check(current, true)
+        // Inverse progress starts with all changes applied.
+        self.check_weights(&current.weights, |i| done[i] != undo)
     }
 
     fn check_structure(&self, current: &Snapshot, appended: usize) -> Result<()> {
@@ -265,11 +320,7 @@ impl Edit {
         let mut keys: Vec<_> = self
             .changes
             .iter()
-            .enumerate()
-            .map(|(i, c)| {
-                let value = if undo { self.previous[i] } else { c.value };
-                (c.group as i32, value.map(f32::to_bits), c.vertex as i32)
-            })
+            .map(|c| (c.group, if undo { c.before } else { c.after }, c.vertex))
             .collect();
         keys.sort_unstable();
         let mut vertices = Vec::new();
@@ -277,7 +328,24 @@ impl Edit {
             let (group, bits, _) = rows[0];
             vertices.clear();
             vertices.extend(rows.iter().map(|r| r.2));
-            emit(group as usize, bits.map(f32::from_bits), &vertices);
+            emit(group as usize, bits.value(), &vertices);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Delta, WeightKey};
+
+    #[test]
+    fn compact_deltas_preserve_absence_and_exact_weight_bits() {
+        assert_eq!(size_of::<Delta>(), 16);
+        let absent = WeightKey::new(None);
+        assert!(absent.value().is_none());
+        for w in [-0., 0., f32::from_bits(1), f32::MIN_POSITIVE, 0.125, 1.] {
+            let key = WeightKey::new(Some(w));
+            assert!(key > absent);
+            assert_eq!(key.value().unwrap().to_bits(), w.to_bits());
         }
     }
 }

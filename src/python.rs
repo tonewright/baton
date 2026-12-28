@@ -230,22 +230,26 @@ impl CheckedEdit {
         runs: Vec<(usize, Bound<'_, PyBytes>)>,
     ) -> PyResult<()> {
         let current = copy(data)?;
-        let mut written = Vec::new();
-        for (group, ids) in runs {
-            let (words, tail) = ids.as_bytes().as_chunks::<4>();
-            if !tail.is_empty() {
-                return Err(diagnostic(Error(
-                    "shape",
-                    "expected packed i32 vertices".into(),
-                )));
-            }
-            written.extend(words.iter().map(|&word| (group, i32::from_ne_bytes(word))));
+        if runs.iter().any(|(_, ids)| ids.as_bytes().len() % 4 != 0) {
+            return Err(diagnostic(Error(
+                "shape",
+                "expected packed i32 vertices".into(),
+            )));
         }
+        // Consume immutable bytes while attached. No expanded per-vertex journal.
+        let written = runs.iter().flat_map(|(group, ids)| {
+            ids.as_bytes()
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(move |&word| (*group, i32::from_ne_bytes(word)))
+        });
         current
             .validate()
-            .and_then(|_| self.0.check_progress(&current, undo, &written))
+            .and_then(|_| self.0.check_progress_iter(&current, undo, written))
             .map_err(diagnostic)
     }
+
     fn additions(&self) -> Vec<String> {
         self.0.additions().iter().map(|g| g.name.clone()).collect()
     }

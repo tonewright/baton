@@ -76,9 +76,10 @@ No weight pruning, normalization, storage limit or game rule is implied.
 3. `Edit::new(snapshot, changes)` consumes the original revision. Each `Change` addresses one
    vertex/group pair once. `Some(f32)` replaces or inserts, `None` removes. Only mapped,
    unlocked groups are writable. Invalid indices, duplicate edits and out-of-range values
-   fail before producing a plan. The edit retains the original, expected weights, forward
-   changes and the previous optional value for each change. Inverse batches use
-   the same destinations. Return `baton::python::CheckedEdit(edit)` to Python.
+   fail before producing a plan. The edit retains the original snapshot and one
+   16-byte record per destination with both optional weights. Checks merge these
+   records with the original rows while comparing the observed memberships.
+   Inverse batches use the same destinations. Return `baton::python::CheckedEdit(edit)` to Python.
 4. `Adapter(native).apply(mesh, edit)` checks the module's edit type and prepares forward
    and inverse batches. Each batch carries a group and immutable bytes of native i32
    vertex IDs. The second field is None for removal or a scalar for a uniform replacement.
