@@ -4,14 +4,14 @@ version = 4
 
 [[package]]
 name = "baton"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "pyo3",
 ]
 
 [[package]]
 name = "baton-probe"
-version = "0.2.1"
+version = "0.2.2"
 dependencies = [
  "baton",
  "pyo3",
