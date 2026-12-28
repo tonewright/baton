@@ -280,6 +280,16 @@ def empty_columns():
         adapter.apply(mesh, native.prepare(data)[0])
     assert weights(mesh) == [{}]
 
+    # A shape key alone must not create deform rows to scan.
+    bare = linked(bpy.data.meshes.new("No deform layer"))
+    bare.data.vertices.add(1)
+    bare.modifiers.new("Skin", "ARMATURE").object = rig
+    bare.shape_key_add(name="Basis")
+    with patch.object(baton, "_columns", side_effect=AssertionError):
+        keyed = probe.adapter.capture(bare)
+    assert keyed["offsets"].tolist() == [0, 0]
+    assert not len(keyed["members"]) and not len(keyed["weights"])
+
 
 def column_checks():
     from types import SimpleNamespace as Record
@@ -326,6 +336,7 @@ def capture_parity():
     mesh.shape_key_add(name="Basis")
     key = mesh.shape_key_add(name="Move")
     key.data[2].co.z = 3
+    key.value = 0.5
     uv = data.uv_layers.new(name="Keep")
     uv.uv[0].vector = (0.25, 0.75)
     direct = baton.Adapter(native, low_memory=True)
@@ -333,6 +344,7 @@ def capture_parity():
     for adapter in (probe.adapter, direct):
         snapshot = baton.capture(mesh)
         plan = native.prepare(snapshot)[0]
+        assert snapshot["positions"][2, 2] == 0
         assert snapshot["edges"].tolist() == [list(e.vertices) for e in data.edges]
         assert snapshot["corners"].tolist() == [c.vertex_index for c in data.loops]
         assert snapshot["triangles"].tolist() == [list(t.loops) for t in data.loop_triangles]

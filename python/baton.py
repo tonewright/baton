@@ -79,6 +79,11 @@ def _memberships(mesh, low_memory, pack):
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
     try:
+        # Both hosts skip shape-key layers when importing into an initialized
+        # BMesh. A scratch integer keeps a missing deform layer detectable.
+        # use_shape_key=False alone only selects the base coordinates.
+        if mesh.shape_keys is not None:
+            bm.verts.layers.int.new()
         bm.from_mesh(mesh, face_normals=False, vertex_normals=False, use_shape_key=False)
         if len(bm.verts) != len(mesh.vertices):
             raise ValueError("identity", "deform layer vertex count changed while reading mesh")

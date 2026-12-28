@@ -112,6 +112,7 @@ class MeasuredMesh:
         self.bm.from_mesh(*args, **kwargs)
         elapsed = perf_counter() - tick
         loaded = counters()
+        assert len(self.bm.verts.layers.shape) == 0, "temporary BMesh copied shape keys"
         peak = (loaded.peak_pagefile - start.private) / 2**20
         print("BMesh load ms / private delta MiB / peak above entry MiB",
               round(elapsed*1000, 1), round((loaded.private-start.private) / 2**20, 1),

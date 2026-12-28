@@ -66,9 +66,10 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   source and three targets, including interrupted Apply and recovery.
 - [Single-mesh timings](PERFORMANCE.md#single-mesh-measurements) compare
   Python and native packing at 50,000 and 100,000 vertices.
-- The earlier [memory study](MEMORY.md) compares both readers on meshes
-  up to 200,000 vertices with UV maps, attributes and shape keys. Those
-  runs predate compact edits and native packing.
+- [Memory measurements](MEMORY.md) cover both readers on meshes up to
+  200,000 vertices with UV maps, attributes and shape keys. The probe checks
+  that temporary BMeshes contain no shape-key layers and fingerprints the
+  source layers before and after Apply and recovery.
 
 ## Before production adoption
 

@@ -104,8 +104,9 @@ Blender write calls from 186,426 to 17,960. Repeated weights already share a cal
 one guarded source and three targets of 50,000 vertices each. Apply includes validation,
 writes and readback. The memory measurement also covers Revert and an interrupted Apply.
 
-For meshes with many shape keys or attributes, `baton.Adapter(native, low_memory=True)`
-[reads memberships directly](docs/MEMORY.md#choosing-a-reader) to avoid a temporary BMesh.
+The default reader [skips shape-key layers](docs/MEMORY.md#shape-key-memory)
+in its temporary BMesh. For a smaller peak, `baton.Adapter(native, low_memory=True)`
+[reads memberships directly](docs/MEMORY.md#choosing-a-reader) and avoids the BMesh entirely.
 
 ## Project
 
