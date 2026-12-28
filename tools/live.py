@@ -321,6 +321,11 @@ def column_checks():
 
 
 def capture_parity():
+    def check_layers(vertices, layer, *columns):
+        # Inspect the temporary BMesh before capture frees it.
+        assert len(vertices.layers.shape) == 0, "temporary BMesh copied shape keys"
+        baton._python_columns(vertices, layer, *columns)
+
     # Mixed face sizes, a loose edge, an isolated vertex and noncanonical group order.
     data = bpy.data.meshes.new("Domains")
     data.from_pydata([(0, 0, 0), (1, 0, 0), (2, 1, 0), (1, 2, 0), (0, 1, 0),
@@ -342,7 +347,7 @@ def capture_parity():
     direct = baton.Adapter(native, low_memory=True)
     original = weights(mesh)
     for adapter in (probe.adapter, direct):
-        snapshot = baton.capture(mesh)
+        snapshot = baton.capture(mesh, _pack=check_layers)
         plan = native.prepare(snapshot)[0]
         assert snapshot["positions"][2, 2] == 0
         assert snapshot["edges"].tolist() == [list(e.vertices) for e in data.edges]
