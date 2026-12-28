@@ -8,6 +8,8 @@
   evidence. See [transaction limits and migration](docs/TRANSACTIONS.md).
 - Added an explicit Create Groups action for sessions with other add-ons'
   dependency-graph handlers. It never removes groups and requires fresh review.
+- Reduced retained edit and recovery data and avoided redundant batch captures.
+  See [measurements](docs/TRANSACTIONS.md#batch-measurements).
 
 ## 0.1.0 — 2026-12-26
 

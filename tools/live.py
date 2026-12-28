@@ -165,7 +165,16 @@ def packed_parity():
         assert any(isinstance(w, bytes) and len(w) > 4 for _, w, _ in packed)
         assert any(isinstance(w, float) for _, w, _ in packed)
         assert any(w is None for _, w, _ in packed)
+    initial = baton.capture(mesh)
+    plan.check_progress(initial, False, [])
+    refused("shape", plan.check_progress, initial, False, [(0, b"abc")])
+    refused("progress", plan.check_progress, initial, False, [(0, array("i", [-1]).tobytes())])
+    journal = [(g, raw) for g, _, raw in plan.packed(False)]
+    refused("progress", plan.check_progress, initial, False, journal + journal[:1])
     probe.adapter.apply(mesh, plan)
+    plan.check_progress(baton.capture(mesh), False, journal)
+    inverse = [(g, raw) for g, _, raw in plan.packed(True)]
+    plan.check_progress(initial, True, inverse)
 
 
 def stale():

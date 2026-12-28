@@ -330,7 +330,8 @@ def _require_ownership():
     # A callback can remove and recreate the identical group at the same
     # address inside a single update. Blender emits no second notification.
     if _foreign_handlers():
-        raise ValueError("ownership", "cannot prove group ownership across dependency-graph callbacks")
+        raise ValueError("ownership", "cannot prove group ownership across dependency-graph callbacks, "
+                         "create approved groups separately and repeat review")
 
 
 def _invalidate(scene, depsgraph):
@@ -368,7 +369,7 @@ def _append(groups, name):
 
 
 class _Step:
-    def __init__(self, adapter, ob, edit, direction, selection):
+    def __init__(self, adapter, ob, edit, direction, selection, dry):
         self.undo = adapter._plan(edit, direction)
         self.create_only = direction == "create_groups"
         self.selection = selection
@@ -376,9 +377,11 @@ class _Step:
         self.low = adapter._low_memory
         self.names = edit.additions()
         batches = getattr(edit, "packed", edit.batches)
-        self.forward, self.inverse = batches(self.undo), batches(not self.undo)
-        if self.create_only and (not self.names or self.forward or self.inverse):
-            raise ValueError("group_plan", "approve only missing groups with no weight changes")
+        if self.create_only:
+            if not self.names or batches(False):
+                raise ValueError("group_plan", "approve only missing groups with no weight changes")
+        elif not dry:
+            self.forward, self.inverse = batches(self.undo), batches(not self.undo)
         self.written = []
         self.phase = "groups" if self.names and not self.undo else "weights"
 
@@ -524,7 +527,8 @@ def _recover(steps, statuses, started, completed):
         except BaseException as exc:
             fail(i, exc, i >= completed)
     # A later recovery or graph handler may have changed an earlier restoration.
-    for i in range(started):
+    # Item zero was checked last, after all such changes.
+    for i in range(1, started):
         if statuses[i] == "restored":
             try:
                 steps[i].verify(steps[i].undo)
@@ -601,7 +605,7 @@ def _transaction(adapter, items, guards, direction, dry):
             raise ValueError("empty", "choose at least one target")
         for index, item in enumerate(items):
             ob, edit, selection = _item(*item)
-            steps.append(_Step(adapter, ob, edit, direction, selection))
+            steps.append(_Step(adapter, ob, edit, direction, selection, dry))
         guards = tuple(_item(*item) for item in guards)
         # Flush graph callbacks once per boundary. No further graph update
         # between checking dependencies and touching the current target.
@@ -612,14 +616,19 @@ def _transaction(adapter, items, guards, direction, dry):
         index = None
         for guard_index, (ob, _, _) in enumerate(guards):
             _unique(seen, ob)
+        # Check the first writer last. Its preflight and source checks
+        # are also its prewrite checks, in the same graph revision.
+        for index in range(1, len(steps)):
+            steps[index].begin()
+        index = None
         sources()
-        for index, step in enumerate(steps):
-            step.begin()
+        index = 0
+        steps[0].begin()
         if dry:
             return
         _in_flight.update(step.edit for step in steps if step.names and not step.create_only)
         for index, step in enumerate(steps):
-            if len(steps) > 1 or guards:
+            if index:
                 bpy.context.view_layer.update()
                 sources()
                 step.verify(step.undo, reviewed=True)
@@ -628,11 +637,20 @@ def _transaction(adapter, items, guards, direction, dry):
             bpy.context.view_layer.update()
             step.verify(not step.undo, initial=True, reviewed=True)
             completed += 1
+            # A completed item only needs its inverse and endpoint checks.
+            step.written.clear()
+            step.forward = None
             statuses[index] = "created" if step.create_only else "restored" if step.undo else "applied"
+        # The last readback already belongs to the final graph revision.
+        # With callbacks, flush any follow-up changes and recheck all items.
         if len(steps) > 1 or guards:
-            bpy.context.view_layer.update()
+            remaining = len(steps) - 1
+            if _foreign_handlers():
+                bpy.context.view_layer.update()
+                remaining = len(steps)
             sources()
-            for index, step in enumerate(steps):
+            for index in range(remaining):
+                step = steps[index]
                 step.verify(not step.undo, reviewed=True)
         return BatchResult("ok", tuple(statuses))
     except BaseException as exc:

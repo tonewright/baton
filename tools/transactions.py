@@ -317,7 +317,7 @@ def selection(adapter, fixture, rig, weights, refused):
 
 def profile(rig, large, counters, case):
     import gc
-    from time import perf_counter
+    from time import perf_counter, thread_time
     adapter = baton.Adapter(native, low_memory=case.endswith("-direct"))
     inputs = [large["grid"](rig, 250, 200, 131072) for _ in range(4)]
     bpy.context.view_layer.update()
@@ -326,14 +326,17 @@ def profile(rig, large, counters, case):
     gc.collect()
     ready = counters()
     times = {}
+    cpu = {}
 
     def timed(key, method):
         def run(*args, **kwargs):
             start = perf_counter()
+            thread_start = thread_time()
             try:
                 return method(*args, **kwargs)
             finally:
                 times[key] = times.get(key, 0.) + (perf_counter()-start)*1000
+                cpu[key] = cpu.get(key, 0.) + (thread_time()-thread_start)*1000
         return run
 
     def prepare(mesh, source):
@@ -346,6 +349,7 @@ def profile(rig, large, counters, case):
 
     guards = [prepare(inputs[0][0], True)]
     targets = [prepare(m, False) for m, _ in inputs[1:]]
+    planned = counters()
     verify = baton._Step.verify
 
     def checked(step, after, **kwargs):
@@ -353,7 +357,17 @@ def profile(rig, large, counters, case):
         return timed(key, verify)(step, after, **kwargs)
 
     write = baton._write
-    with patch.object(baton._Step, "verify", checked), patch.object(baton, "_write", timed("write", write)):
+    reads = 0
+    capture = baton.capture
+
+    def counted(*args, **kwargs):
+        nonlocal reads
+        reads += 1
+        return capture(*args, **kwargs)
+
+    with (patch.object(baton._Step, "verify", checked),
+          patch.object(baton, "_write", timed("write", write)),
+          patch.object(baton, "capture", counted)):
         timed("apply", adapter.apply_many)(targets, guards=guards)
     success = counters()
     timed("revert", adapter.revert_many)(targets, guards=guards)
@@ -374,9 +388,12 @@ def profile(rig, large, counters, case):
     for m, original in inputs:
         large["verify"](adapter.capture(m), original)
     mib = [ready.private, ready.peak_pagefile, success.peak_pagefile, end.peak_pagefile, end.peak_ws]
-    print("Batch", case, "ms", {k:round(v,1) for k,v in times.items()},
+    print("Batch", case, "planned private MiB", round(planned.private/2**20, 1),
+          "Apply captures", reads, "ms", {k:round(v,1) for k,v in times.items()},
+          "main thread CPU ms", {k:round(cpu[k],1) for k in ("apply", "revert", "recovery")},
           "MiB ready/previous peak/apply peak/end peak/peak WS",
           [round(v/2**20,1) for v in mib], flush=True)
+
 
 def provision(adapter, fixture, rig, weights):
     """Use a separate append-only action when handlers prevent ownership."""
@@ -406,12 +423,36 @@ def provision(adapter, fixture, rig, weights):
     handlers.depsgraph_update_post.append(observe)
     try:
         failure("ownership", adapter.apply_many, items)
+        failure("group_plan", adapter.create_groups,
+                [(source, native.prepare(adapter.capture(source))[0])])
+        # Failure between two appends must keep the known prefix in place.
+        partial = missing()
+        partial.vertex_groups.remove(partial.vertex_groups["root"])
+        original = weights(partial)
+        approved = native.append(adapter.capture(partial), [(2, "tip"), (0, "root")], False)
+        append = baton._append
+
+        def stop(groups, name):
+            if name == "root":
+                raise RuntimeError("interrupted during the second addition")
+            return append(groups, name)
+
+        with patch.object(baton, "_append", stop):
+            r = failure("creation_failed", adapter.create_groups, [(partial, approved)])
+        assert r.statuses == ("unknown",) and r.index == 0
+        assert list(partial.vertex_groups.keys()) == ["mask", "helper", "tip"]
+        assert weights(partial) == original
+
         failure("group_plan", adapter.create_groups, items[:2] + [plan(meshes[2], True)])
         failure("alias", adapter.create_groups, [items[0], items[0]])
         meshes[2].vertex_groups["mask"].lock_weight = False
         failure("stale", adapter.create_groups, items)
         assert all("tip" not in m.vertex_groups for m in meshes)
         meshes[2].vertex_groups["mask"].lock_weight = True
+        source.vertex_groups["mask"].lock_weight = True
+        r = failure("stale", adapter.create_groups, items, guards=guards)
+        assert r.guard_index == 0 and r.statuses == ("untouched",)*3
+        source.vertex_groups["mask"].lock_weight = False
         adapter.preflight(items[0][0], items[0][1], "create_groups")
         assert all("tip" not in m.vertex_groups for m in meshes)
         with patch.object(baton, "_write") as writer:
@@ -422,7 +463,11 @@ def provision(adapter, fixture, rig, weights):
         failure("stale", adapter.create_groups, items)
         # Re-review the actual new palette and apply a separate weight edit.
         fresh = [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
-        adapter.apply_many(fresh, guards=guards)
+        with patch.object(baton, "capture", wraps=baton.capture) as captures:
+            adapter.apply_many(fresh, guards=guards)
+        checked = [call.args[0] for call in captures.call_args_list]
+        # With handlers, the final refresh rechecks even the last readback.
+        assert checked[-4:] == [source, *meshes]
         adapter.revert_many(fresh, guards=guards)
         assert [weights(m) for m in meshes] == before
         for m in meshes:
