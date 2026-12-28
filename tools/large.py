@@ -29,7 +29,9 @@ def grid(rig, width, height, levels):
     expected = np.full((n, 4), -1, np.float32)
     expected[:, 1] = 0.125
     expected[::2, 3] = 0.25
-    # Scramble the order and use binary fractions to permit exact comparison.
+    # The odd stride permutes each power-of-two range from offset 19.
+    # Binary fractions allow exact checks. The two groups skip vertices
+    # at different intervals so the missing memberships rarely coincide.
     for i in range(n):
         weight = ((i * 40503 + 19) % levels) / (levels * 2)
         if i % 13:
@@ -103,7 +105,8 @@ def batch_storage(plan):
         _, temporary = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    scalar_calls = sum(len(raw)//4 if isinstance(w, bytes) else 1 for _, w, raw in forward)
+    scalar_calls = sum(len(memoryview(raw).cast("i")) if isinstance(w, bytes) else 1
+                       for _, w, raw in forward)
     print("Writer calls scalar / default", scalar_calls, counter.calls, "traced peak bytes", temporary)
 
 
@@ -131,10 +134,11 @@ def partial_write(mesh, original, adapter=probe.adapter):
             return write(target, runs, journal)
         for group, values, ids in runs:
             if isinstance(values, bytes):
-                cut = len(ids) // 8 * 4
+                vertices = memoryview(ids).cast("i")
+                cut = (len(vertices) // 2) * vertices.itemsize
                 assert 0 < cut < len(ids) == len(values)
                 write(target, [(group, values[:cut], ids[:cut])], journal)
-                first = memoryview(ids).cast("i")[0]
+                first = vertices[0]
                 assert target.vertex_groups[group].weight(first) != original[first, group]
                 raise RuntimeError("interrupted inside packed replacements")
         raise AssertionError("expected at least one packed column")
@@ -186,6 +190,7 @@ def interrupted_blocks(rig, adapter, refused):
 
             def write(vertices, value, mode):
                 nonlocal calls
+                # The smallest nonzero middle increment is 2**-18. Every tail is smaller.
                 level = 0 if mode == "REPLACE" else (1 if value >= 2**-18 else 2)
                 if level == stage:
                     calls += 1

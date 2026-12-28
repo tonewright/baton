@@ -1,0 +1,1 @@
+- During review, leave obvious numbers inline, name non-obvious limits and scales, and add a short comment when the reason for a value is unclear.

@@ -68,6 +68,7 @@ fn any_interrupted_batch_prefix_can_be_reversed() {
     let mut before = vec![];
     let mut after = vec![];
     let mut changes = vec![];
+    // Three editable groups with three states each (absent, zero, positive).
     for old in (0..27).map(row) {
         for new in (0..27).map(row) {
             for group in [3, 0, 2] {
@@ -145,6 +146,7 @@ fn append_only_plans_check_both_palettes_and_preserve_zero() {
         assert!(Edit::with_groups(before.clone(), bad, vec![]).is_err());
     }
     let mut long = before.clone();
+    // Each é takes two UTF-8 bytes, so this name exceeds the limit by one byte.
     long.bones[1].name = "é".repeat(32);
     assert!(Edit::with_groups(long, vec![(1, "é".repeat(32))], vec![]).is_err());
     let edit = Edit::with_groups(before.clone(), vec![add], vec![zero]).unwrap();

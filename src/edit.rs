@@ -1,5 +1,7 @@
 use crate::{Error, Group, Result, Snapshot, Weights, check_weight};
 
+const MAX_GROUP_NAME_BYTES: usize = 63;
+
 /// A replacement or removal for a single membership.
 #[derive(Clone, Copy, Debug)]
 pub struct Change {
@@ -36,11 +38,13 @@ enum Stage {
 
 impl Stage {
     fn weight(self, destination: WeightKey) -> WeightKey {
-        // Match the exact binary prefixes used by _write_block.
+        // Match the two nine-bit steps in Python's _write_block.
+        const BASE_SCALE: f32 = (1 << 9) as f32;
+        const MIDDLE_SCALE: f32 = BASE_SCALE * BASE_SCALE;
         let scale = match self {
             Self::Full => return destination,
-            Self::Base => 512.0,
-            Self::Middle => 262_144.0,
+            Self::Base => BASE_SCALE,
+            Self::Middle => MIDDLE_SCALE,
         };
         WeightKey::new(destination.value().map(|w| (w * scale).floor() / scale))
     }
@@ -94,10 +98,14 @@ impl Edit {
         }
         let original_groups = before.groups.len();
         for (bone, name) in additions {
-            if name.len() > 63 || before.bones.get(bone).map(|b| &b.name) != Some(&name) {
+            if name.len() > MAX_GROUP_NAME_BYTES
+                || before.bones.get(bone).map(|b| &b.name) != Some(&name)
+            {
                 return Err(Error(
                     "mapping",
-                    format!("expected exact bone name within 63 UTF-8 bytes at row {bone}"),
+                    format!(
+                        "expected exact bone name within {MAX_GROUP_NAME_BYTES} UTF-8 bytes at row {bone}"
+                    ),
                 ));
             }
             if before.groups.iter().any(|g| g.name == name) {
