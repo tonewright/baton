@@ -2,15 +2,44 @@
 
 ## Transaction weight checks
 
-The adapter reads Blender's original vertex groups for every transaction
-check, including diagnostic reads. No temporary BMesh is needed. This
-reduces peak memory and costs more time on sparsely weighted meshes.
-The [capture options](MEMORY.md#choosing-a-reader) still control preview
-and planning reads outside a transaction.
+The [native deform reader](INTEGRATION.md#native-deform-reader) reads
+the current weights of each vertex in one copy. It avoids per-membership
+Python objects and a temporary BMesh. Other builds use streamed RNA.
+The [capture options](MEMORY.md#choosing-a-reader) control preview and
+planning reads outside a transaction.
 
 On Windows x64, a 100,000-vertex triangle grid had 336,424 memberships.
-The table compares the BMesh path in `3f9c67d` with direct transaction
-reads. Times are medians of six alternating pairs after warm-up.
+These medians include geometry and metadata checks. Each comparison
+used six timed rounds after warm-up, reversing reader order each round.
+All readers saw the same mesh and equivalent plans. Timings vary with load.
+
+| Blender | Check | BMesh (`3f9c67d`) | Streamed RNA (`640501f`) | Native |
+| --- | --- | ---: | ---: | ---: |
+| 4.5.9 LTS | Preflight | 158 ms | 244 ms | 69 ms |
+| 4.5.9 LTS | Apply readback | 181 ms | 263 ms | 81 ms |
+| 4.5.9 LTS | Recovery check | 247 ms | 315 ms | 124 ms |
+| 5.1.2 | Preflight | 196 ms | 313 ms | 85 ms |
+| 5.1.2 | Apply readback | 150 ms | 271 ms | 69 ms |
+| 5.1.2 | Recovery check | 203 ms | 313 ms | 173 ms |
+
+Recovery measures the journal check after half of the forward runs.
+The benchmark executed the inverse writes and verified the restored
+weights separately. This column does not measure total rollback time.
+
+The [profile command](INTEGRATION.md#reproduce-the-profiles) compares
+full columns, streamed RNA and native reads in the same wheel when
+available. Python allocation measurements exclude Rust buffers and
+Blender's own allocations. On Blender 5.1.2, streamed RNA and native
+checks each peaked at 3.0 MiB of Python allocations on the 100k grid.
+In fresh processes on both hosts, preflight with the native reader
+stayed below the setup peak, bounding additional process commit above
+the preflight baseline at 9.4 MiB. This bound depends on allocator reuse.
+
+### Previous switch from BMesh to streamed RNA
+
+On Windows x64, a 100,000-vertex triangle grid had 336,424 memberships.
+The table compares the BMesh path in `3f9c67d` with direct RNA reads
+in `640501f`. Times are medians of six alternating pairs after warm-up.
 The recovery column covers the journal check after half the forward
 runs completed, excluding inverse writes and final verification.
 
@@ -25,7 +54,7 @@ commit peak during the BMesh read. Direct reads stayed below the setup
 peak, so the table reports an upper bound on the increase. Allocator
 reuse and system load vary.
 
-The matching wheel switches to two bulk field reads for wide rows.
+The RNA reader switches to two bulk field reads for wide rows.
 On a 20,000-vertex test with 16 memberships per vertex in Blender 5.1.2,
 this reduced median weight checking from 129 to 88 ms compared with
 iterating individual RNA elements. The previous BMesh read took 28 ms

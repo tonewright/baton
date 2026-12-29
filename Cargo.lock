@@ -6,6 +6,14 @@ version = 4
 name = "baton"
 version = "0.2.2"
 dependencies = [
+ "baton-deform",
+ "pyo3",
+]
+
+[[package]]
+name = "baton-deform"
+version = "0.2.2"
+dependencies = [
  "pyo3",
 ]
 

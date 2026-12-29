@@ -117,8 +117,36 @@ Create `baton.Adapter(native)` or
 `capture(mesh)` and `apply(mesh, edit)` on the main thread. Use the original
 mesh object in Object Mode. `capture(mesh, evaluated=True)` is for inspection.
 The low-memory option controls initial capture. Transactions always read
-the original vertex collections directly.
+the original mesh directly.
 See [the exact input requirements](CONTRACT.md#identity-and-space).
+
+## Native deform reader
+
+The `python` feature includes the [deform bridge](../deform/src/lib.rs)
+on Windows x64. Keep the `deform` directory with the checkout. The bridge
+builds into the same wheel and requires no separate installation.
+It recognizes these release builds by version, source hash, date and time.
+
+| Blender | Source hash | Build date and time |
+| --- | --- | --- |
+| 4.5.9 LTS | `8bf95cbd38d1` | 2026-04-21 01:33:45 |
+| 5.1.2 | `ec6e62d40fa9` | 2026-05-19 01:37:34 |
+
+Blender's internal layout can change between builds. Before adding a
+build, verify the offsets and lengths in the SDNA of a file written by
+that build. Check the Mesh, ID, CustomData, CustomDataLayer, MDeformVert
+and MDeformWeight definitions and the RNA group accessor. Run the native
+and RNA parity checks, interrupted writes and UI checks on the new host.
+Unlisted builds automatically use the existing RNA reader.
+
+The current layouts follow Blender's
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesdna/DNA_meshdata_types.h)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/makesdna/DNA_meshdata_types.h)
+deform arrays. The bridge uses Windows
+[ReadProcessMemory](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory)
+only on the current Blender process. Windows checks accessibility.
+The layout checks and synchronous main-thread contract are still required.
+The bridge never writes through a Blender address.
 
 ## Handle failures
 
@@ -129,6 +157,7 @@ the detail. Let unexpected Python exceptions propagate to your error handler.
 | --- | --- |
 | `version`, `contract`, `edit_type`, `guard_type` | Check the adapter, wheel and module identity. Restart Blender after replacing a DLL. |
 | `dtype`, `shape`, `layout` | Fix the producer against the [numeric columns](CONTRACT.md#numeric-columns). |
+| `capture` | Stop the operation. Refresh and inspect the mesh and rig before preparing a new plan. |
 | `mode`, `binding`, `readonly`, `protected` | Fix object state or revise the edit's destinations before trying again. |
 | `stale` | Discard the plan, recapture inputs and repeat review. |
 | `alias` | Use each object and mesh data block only once across targets and sources. |
@@ -158,8 +187,9 @@ python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
 
 `--profile` times [triangle capture and matching checks](PERFORMANCE.md#authoring-capture-and-verification)
-and [transaction weight checks](PERFORMANCE.md#transaction-weight-checks),
-then compares Python and native membership packing and scalar
+and [transaction weight checks](PERFORMANCE.md#transaction-weight-checks)
+using full columns, streamed RNA and the native deform reader when available.
+It also compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
 `--sparse-profile` isolates [sparse extraction](MEMORY.md#sparse-weight-extraction)
 on the 200k keyed grid with full and vertex-only BMesh inputs. Adding

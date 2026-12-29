@@ -456,6 +456,7 @@ class Adapter:
         self._low_memory = low_memory
         self._pack = getattr(native, "_deform_columns", None)
         self._stream = self._pack is not None and hasattr(native.CheckedEdit, "_check_rows")
+        self._mesh_rows = hasattr(native.CheckedEdit, "_check_mesh")
 
     def _read(self, ob, *, evaluated=False, writing=False, refresh=False, geometry_only=False):
         return capture(ob, evaluated=evaluated, low_memory=self._low_memory or not refresh,
@@ -483,10 +484,12 @@ class Adapter:
                 if matches:
                     # Check the live rows on the original mesh in this graph revision.
                     del state
-                    if guard:
-                        plan._check_rows(ob.data.vertices, None, False)
-                    else:
-                        plan._check_rows(ob.data.vertices, None, False, group_count, after, progress)
+                    args = () if guard else (group_count, after, progress)
+                    mesh = ob.data
+                    # Only an explicit success can skip RNA. A failed native
+                    # read raises and must never be retried on changed data.
+                    if not self._mesh_rows or plan._check_mesh(mesh, *args) is not True:
+                        plan._check_rows(mesh.vertices, None, False, *args)
                     return ids
                 # Preserve the full validator's diagnostics on structural
                 # differences. A detected mismatch can never authorize a write.

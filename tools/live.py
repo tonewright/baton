@@ -437,6 +437,70 @@ def transaction_rows():
         rows[-1].groups.pop()
 
 
+def native_transaction_rows():
+    from types import SimpleNamespace
+
+    # Cross the native 64 KiB block boundary with both empty and wide rows.
+    mesh = fixture(rig, 1026)
+    last = len(mesh.data.vertices) - 1
+    boundary = 4096
+    for group in mesh.vertex_groups:
+        group.remove([0])
+    for i in range(16):
+        extra = mesh.vertex_groups.new(name=f"layer{i}")
+        extra.add([boundary - 1, boundary, last], i / 16, "REPLACE")
+        extra.lock_weight = True
+    adapter = baton.Adapter(native, low_memory=True)
+    data = adapter.capture(mesh)
+    guard = adapter.guard(data)
+    plan = native.prepare(data)[0]
+    original = weights(mesh)
+    # Independent reference reads use the original per-element RNA packer.
+    reference = baton.capture(mesh, low_memory=True)
+    guard.check(reference)
+    known = (bpy.app.version, bpy.app.build_hash, bpy.app.build_date, bpy.app.build_time) in {
+        ((4, 5, 9), b"8bf95cbd38d1", b"2026-04-21", b"01:33:45"),
+        ((5, 1, 2), b"ec6e62d40fa9", b"2026-05-19", b"01:37:34"),
+    }
+    if not known or bpy.app.build_type != b"Release" or sys.platform != "win32":
+        adapter.preflight(mesh, plan)
+        return
+    assert adapter._mesh_rows
+    assert guard._check_mesh(mesh.data)
+    assert plan._check_mesh(mesh.data, len(mesh.vertex_groups), False, None)
+    with patch.object(baton.threading, "current_thread", return_value=object()):
+        refused("thread", guard._check_mesh, mesh.data)
+    duplicate = mesh.data.copy()
+    try:
+        refused("capture", guard._check_mesh, duplicate)
+    finally:
+        bpy.data.meshes.remove(duplicate)
+    # A build without a verified layout must decline before any address read.
+    app = SimpleNamespace(version=(5, 1, 2), build_hash=b"unknown", build_date=b"", build_time=b"")
+    with patch.dict(sys.modules, bpy=SimpleNamespace(app=app)):
+        assert guard._check_mesh(mesh.data) is False
+    with (patch.object(baton.bmesh, "new", side_effect=AssertionError),
+          patch.object(baton, "_columns", side_effect=AssertionError)):
+        for i in (boundary - 1, boundary, last):
+            extra.remove([i])
+            refused("stale", guard._check_mesh, mesh.data)
+            extra.add([i], 15 / 16, "REPLACE")
+            assert guard._check_mesh(mesh.data)
+        # Reallocate membership storage, then restore in a different order.
+        zero = mesh.vertex_groups["layer0"]
+        zero.remove([last])
+        for use_native in (False, True):
+            with patch.object(adapter, "_mesh_rows", use_native):
+                refused("stale", adapter.preflight, mesh, plan)
+        zero.add([last], 0., "REPLACE")
+        assert guard._check_mesh(mesh.data)
+        adapter.apply(mesh, plan)
+        assert plan._check_mesh(mesh.data, len(mesh.vertex_groups), True, None)
+        adapter.revert(mesh, plan)
+        assert guard._check_mesh(mesh.data)
+    assert weights(mesh) == original
+
+
 def wide_transaction_rows():
     from types import SimpleNamespace as Record
 
@@ -722,6 +786,7 @@ rest_edit()
 empty_columns()
 background_weights()
 transaction_rows()
+native_transaction_rows()
 wide_transaction_rows()
 column_checks()
 capture_parity()

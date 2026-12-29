@@ -91,11 +91,12 @@ restores the weights and leaves those groups in place.
 ## Performance
 
 [Transaction checks](docs/PERFORMANCE.md#transaction-weight-checks)
-read the original vertex groups without allocating a temporary BMesh.
-On a 100,000-vertex triangle mesh in Blender 5.1.2, added peak process
-commit during preflight fell from 79.1 MiB to at most 7.1 MiB. This
-trades speed for memory on sparse meshes. Median preflight on that
-fixture increased from 138 to 252 ms.
+read the live weights without allocating a temporary BMesh. On
+[two Windows x64 builds](docs/INTEGRATION.md#native-deform-reader)
+Baton reads the deform layer directly in Rust. On a 100,000-vertex
+triangle mesh in Blender 5.1.2, median preflight fell from 313 ms with
+streamed RNA to 85 ms with the native reader. Added peak process commit
+stayed below 9.4 MiB. Other builds keep streamed RNA.
 
 For large meshes in Blender's UI or background mode, Baton can copy just
 the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)

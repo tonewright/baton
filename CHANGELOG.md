@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+- [Read live deform rows in Rust](docs/INTEGRATION.md#native-deform-reader)
+  for transaction checks on qualified Windows x64 Blender builds. Other
+  builds keep streamed RNA checks. No change to the exchange format.
 - Removed temporary BMeshes from transaction reads, including diagnostics
-  and recovery. Wide rows use bounded bulk reads. [Preflight uses less
-  memory but can take longer](docs/PERFORMANCE.md#transaction-weight-checks).
+  and recovery. The [RNA fallback](docs/PERFORMANCE.md#transaction-weight-checks)
+  uses bounded bulk reads on wide rows.
 - [Check transaction weights one vertex at a time](docs/PERFORMANCE.md#transaction-weight-checks)
   during preflight, readback and recovery. Guard checks and group changes
   use the same path. Public captures still return owned arrays.

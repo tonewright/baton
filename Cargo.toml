@@ -1,5 +1,5 @@
 [workspace]
-members = ["example"]
+members = ["example", "deform"]
 default-members = ["."]
 resolver = "3"
 
@@ -16,7 +16,10 @@ license = "GPL-3.0-or-later"
 publish = false
 
 [features]
-python = ["dep:pyo3"]
+python = ["dep:pyo3", "dep:baton-deform"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py311"], optional = true }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+baton-deform = { path = "deform", optional = true }

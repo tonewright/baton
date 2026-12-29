@@ -330,6 +330,16 @@ fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
 
 #[pymethods]
 impl ReadGuard {
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn _check_mesh(&self, mesh: &Bound<'_, PyAny>) -> PyResult<bool> {
+        check_mesh(
+            mesh,
+            self.0.ids[2],
+            ExpectedRows::original(&self.0.weights),
+            self.0.groups.len(),
+        )
+    }
+
     fn _matches_structure(&self, data: &Bound<'_, PyAny>) -> PyResult<bool> {
         matches_structure(data, &self.0, &self.0.groups)
     }
@@ -369,6 +379,15 @@ type Progress<'py> = (
 );
 
 impl CheckedEdit {
+    fn expected(&self, after: bool, progress: Option<Progress<'_>>) -> PyResult<ExpectedRows<'_>> {
+        if let Some((runs, group, base, middle)) = progress {
+            // During recovery "after" identifies the state at entry (undo).
+            self.progress(after, runs, group, base.as_bytes(), middle.as_bytes())
+        } else {
+            Ok(self.0.rows(after))
+        }
+    }
+
     fn progress(
         &self,
         undo: bool,
@@ -424,6 +443,22 @@ impl CheckedEdit {
         matches_structure(data, s, &s.groups[..original + appended])
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn _check_mesh(
+        &self,
+        mesh: &Bound<'_, PyAny>,
+        group_count: usize,
+        after: bool,
+        progress: Option<Progress<'_>>,
+    ) -> PyResult<bool> {
+        check_mesh(
+            mesh,
+            self.0.original().0.ids[2],
+            self.expected(after, progress)?,
+            group_count,
+        )
+    }
+
     fn _check_rows(
         &self,
         vertices: &Bound<'_, PyAny>,
@@ -433,13 +468,13 @@ impl CheckedEdit {
         after: bool,
         progress: Option<Progress<'_>>,
     ) -> PyResult<()> {
-        let rows = if let Some((runs, group, base, middle)) = progress {
-            // During recovery "after" identifies the state at entry (undo).
-            self.progress(after, runs, group, base.as_bytes(), middle.as_bytes())?
-        } else {
-            self.0.rows(after)
-        };
-        check_rows(vertices, layer, empty, rows, group_count)
+        check_rows(
+            vertices,
+            layer,
+            empty,
+            self.expected(after, progress)?,
+            group_count,
+        )
     }
 
     fn check_progress(
@@ -591,6 +626,55 @@ fn _deform_columns(
     values.flush(weights)
 }
 
+fn stale_rows() -> PyErr {
+    diagnostic(Error(
+        "stale",
+        "memberships or weights changed, capture again".into(),
+    ))
+}
+
+fn check_row(
+    expected: &mut ExpectedRows<'_>,
+    group_count: usize,
+    i: usize,
+    row: &[(i32, f32)],
+) -> PyResult<()> {
+    if expected.matches(i, row.iter().copied()) {
+        return Ok(());
+    }
+    // Matching rows inherit validation from the plan. Diagnose a bad
+    // observed row without ever accepting a second read in its place.
+    let mut last = -1;
+    for &(g, w) in row {
+        if g <= last || g as usize >= group_count {
+            return Err(diagnostic(Error(
+                "membership",
+                format!("vertex {i} needs strictly increasing valid groups, got {g}"),
+            )));
+        }
+        crate::check_weight(i, g as usize, w).map_err(diagnostic)?;
+        last = g;
+    }
+    Err(stale_rows())
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn check_mesh(
+    mesh: &Bound<'_, PyAny>,
+    uid: u64,
+    mut expected: ExpectedRows<'_>,
+    group_count: usize,
+) -> PyResult<bool> {
+    main_thread(mesh.py())?;
+    let n = mesh.getattr("vertices")?.len()?;
+    if n != expected.len() {
+        return Err(stale_rows());
+    }
+    baton_deform::visit(mesh, uid, n, group_count, |i, row| {
+        check_row(&mut expected, group_count, i, row)
+    })
+}
+
 fn check_rows(
     vertices: &Bound<'_, PyAny>,
     layer: &Bound<'_, PyAny>,
@@ -598,48 +682,26 @@ fn check_rows(
     mut expected: ExpectedRows<'_>,
     group_count: usize,
 ) -> PyResult<()> {
-    let stale = || {
-        diagnostic(Error(
-            "stale",
-            "memberships or weights changed, capture again".into(),
-        ))
-    };
     let n = row_count(vertices.py(), vertices)?;
     if n != expected.len() {
-        return Err(stale());
+        return Err(stale_rows());
     }
     if empty {
         // A missing BMesh deform layer represents one empty span per vertex.
         for i in 0..expected.len() {
             if !expected.matches(i, std::iter::empty()) {
-                return Err(stale());
+                return Err(stale_rows());
             }
         }
         return Ok(());
     }
     let offsets = expected.original_offsets();
     visit_rows(vertices, layer, n, Some(offsets), |i, row| {
-        if expected.matches(i, row.iter().copied()) {
-            return Ok(());
-        }
-        // Matching rows inherit validation from the plan. Diagnose a bad
-        // observed row without ever accepting a second read in its place.
-        let mut last = -1;
-        for &(g, w) in row {
-            if g <= last || g as usize >= group_count {
-                return Err(diagnostic(Error(
-                    "membership",
-                    format!("vertex {i} needs strictly increasing valid groups, got {g}"),
-                )));
-            }
-            crate::check_weight(i, g as usize, w).map_err(diagnostic)?;
-            last = g;
-        }
-        Err(stale())
+        check_row(&mut expected, group_count, i, row)
     })
 }
 
-fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
+fn main_thread(py: Python<'_>) -> PyResult<()> {
     let threading = py.import("threading")?;
     if !threading
         .call_method0("current_thread")?
@@ -650,6 +712,11 @@ fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
             "read memberships on Blender's main thread".into(),
         )));
     }
+    Ok(())
+}
+
+fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
+    main_thread(py)?;
     let n = vertices.len()?;
     if n >= i32::MAX as usize {
         return Err(diagnostic(Error(

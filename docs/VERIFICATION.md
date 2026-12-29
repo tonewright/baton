@@ -21,6 +21,7 @@ with automatic script execution disabled.
 | [Rust example](../examples/checked_edit.rs) | Reordered groups, forward and inverse values, stale replay |
 | [Contract](../tests/contract.rs) | Geometry, corner indices, world coordinates, malformed inputs and protected groups |
 | [Recovery](../tests/recovery.rs) | 729 sparse weight transitions against a dense reference, interrupted batches in both directions, malformed rows and write journals |
+| [Windows deform bridge](../deform/src/lib.rs) | Unsupported builds, wrong mesh identity and vertex count, invalid layer index, inaccessible storage and failure after a valid row |
 | [Package](../tools/test_package.py) | ZIP contents, native DLL match, licenses, ABI tag, wheel metadata and RECORD hashes |
 | [Live Blender](../tools/live.py) | Original and evaluated meshes, buffer ownership, packed and scalar batches, preflight, readback and rollback |
 | [Interactive Blender](../tools/interactive.py) | Saved state, selection, temporary IDs, undo and redo, guarded edits and recovery in the UI event loop |
@@ -58,6 +59,12 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   The probe also tests out-of-order vertices, duplicate and invalid groups,
   nonfinite weights and a missing deform layer. Wide rows exercise
   buffer reuse, width changes, short reads and interrupted writes.
+- **Native deform reads.** On qualified builds the probe requires native
+  guard and edit checks to succeed against an independently captured
+  RNA reference. It changes entries around a block boundary and at the
+  last vertex, restores a zero in a different storage order and checks
+  both directions. An unknown build declines the fast path. The probe
+  rejects another mesh with identical contents and off-thread reads.
 - **Distinct weights.** Both readers interrupt the first block before any
   other writes complete. They also interrupt each of the three passes in a
   later block during Apply and Revert. The probe checks every

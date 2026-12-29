@@ -10,8 +10,13 @@ Memory and elapsed time vary with allocator reuse and system load.
 Use `baton.Adapter(native)` for faster initial captures. To skip the
 temporary BMesh on initial capture, use `baton.Adapter(native, low_memory=True)`.
 Both configurations [read live rows directly](PERFORMANCE.md#transaction-weight-checks)
-during preflight, guard checks, readback and recovery. The matching
-native module keeps up to eight pairs of scratch buffers during one
+during preflight, guard checks, readback and recovery. The
+[native deform reader](INTEGRATION.md#native-deform-reader) copies up to
+64 KiB of vertex descriptors at once and reuses two row buffers for the
+original bytes and sorted pairs. Scratch depends on the widest row
+and the fixed block limit. It never includes a copy of the topology.
+
+The RNA fallback keeps up to eight pairs of scratch buffers during one
 check. Each pair holds group IDs and weights for one row width, with
 one copy in Python arrays and one in Rust. Reusing the buffers never
 reuses the previous row's values.

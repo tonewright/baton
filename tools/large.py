@@ -243,34 +243,41 @@ def interrupted_blocks(rig, adapter, refused):
 
 
 def transaction_profile(mesh, edit, original):
-    """Compare the two transaction paths in one wheel and graph revision."""
+    """Compare full columns, streamed RNA and the installed reader."""
     adapter = baton.Adapter(native)
     assert adapter._stream
+    fast = adapter._mesh_rows and edit._check_mesh(mesh.data, len(mesh.vertex_groups), False, None)
+    readers = ["columns", "RNA"]
+    if fast:
+        readers.append("native")
+
+    def select(reader):
+        adapter._stream = reader != "columns"
+        adapter._mesh_rows = reader == "native"
 
     def measure(name, run):
-        samples = [[], []]
+        samples = {reader: [] for reader in readers}
         for i in range(7):
-            for stream in ((False, True) if i % 2 else (True, False)):
-                adapter._stream = stream
+            for reader in (readers if i % 2 else reversed(readers)):
+                select(reader)
                 start = perf_counter()
                 run()
                 if i:
-                    samples[stream].append((perf_counter() - start) * 1000)
-        adapter._stream = True
-        print("Transaction", name, "columns / streamed median ms",
-              *(round(median(s), 2) for s in samples), flush=True)
+                    samples[reader].append((perf_counter() - start) * 1000)
+        select(readers[-1])
+        print("Transaction", name, " / ".join(readers), "median ms",
+              *(round(median(s), 2) for s in samples.values()), flush=True)
 
     measure("preflight", lambda: adapter.preflight(mesh, edit))
-    for stream in (False, True):
-        adapter._stream = stream
+    for reader in readers:
+        select(reader)
         tracemalloc.start()
         try:
             adapter.preflight(mesh, edit)
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        print("Transaction preflight", "streamed" if stream else "columns",
-              "traced peak bytes", peak, flush=True)
+        print("Transaction preflight", reader, "traced peak bytes", peak, flush=True)
     adapter.apply(mesh, edit)
     measure("edited", lambda: adapter.preflight(mesh, edit, "revert"))
     adapter.revert(mesh, edit)

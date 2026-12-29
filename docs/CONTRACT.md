@@ -114,15 +114,29 @@ This includes unchanged, locked and unmapped groups. Each sorted row must
 end at exactly the expected membership boundary. An explicit zero remains
 different from absence.
 
-All transaction reads use the original vertex collections. They never
-allocate a BMesh or run the vertex-copy operator. Matching checks skip
-full weight columns. The first different
-row fails the check. A structural mismatch can still materialize the full
-snapshot to diagnose invalid input and cannot become a successful check.
+All transaction reads use the original mesh. They never allocate a BMesh
+or run the vertex-copy operator. Matching checks skip full weight columns.
+The first different row fails the check. A structural mismatch can still
+materialize the full snapshot to diagnose invalid input and cannot become
+a successful check.
 Older native modules retain the full capture path with direct row reads.
 
-The matching wheel uses the original row width only to choose a read
-method. When the original and live rows both have at least eight entries,
+On [two Windows x64 builds](INTEGRATION.md#native-deform-reader) the
+wheel reads the live deform layer using a [read-only bridge](../deform/src/lib.rs).
+It checks mesh identity, vertex count and the layer index and type.
+The bridge reads blocks of vertex descriptors and copies each nonempty
+row of group IDs and weights into reusable scratch. It sorts each row
+and uses the same comparison as the RNA reader. No Blender address is
+cached between calls. The GIL stays held and the successful read loop
+never calls back into Python. A bad header, short copy, invalid row or
+failed comparison stops the check. A later successful read cannot clear
+an observed mismatch.
+
+Other builds and meshes without a deform layer use Blender RNA. This
+fallback also applies to older wheels with streamed checks. Full diagnostic
+reads use RNA on every host. The RNA reader in the matching wheel uses
+the original row width only to choose a read method. When both the
+original and live rows have at least eight entries,
 the adapter reads group IDs and weights into separate arrays sized to
 the current row. It resets both arrays to invalid values before each use.
 Shorter rows use element iteration. Both paths sort and check the whole
