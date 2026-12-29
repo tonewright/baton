@@ -22,9 +22,16 @@ and the default capture dictionary are unchanged. Existing `Edit::new`,
 | Owned read guards and coordinated edits | `baton.COORDINATED_EDITS` and `native.COORDINATED_EDITS` |
 | Optional original vertex selection | `baton.VERTEX_SELECTION` |
 
-To enable both performance improvements, rebuild the wheel, replace the
-adapter and restart Blender. Use `adapter.capture(mesh)` for native packing.
-The module-level `baton.capture(mesh)` still uses Python. A v0.2.0 wheel
+To upgrade to 0.2.3, include the `deform` crate in your source checkout,
+rebuild the wheel, replace the adapter and restart Blender. Use
+`adapter.capture(mesh)` for native packing. The module-level
+`baton.capture(mesh)` still uses Python.
+
+The matching pair streams transaction checks through the
+[native reader or RNA](INTEGRATION.md#native-deform-reader) regardless of
+the initial capture setting. With a 0.2.2 wheel, the 0.2.3 adapter falls
+back to owned weight columns during checks. A 0.2.2 adapter retains its
+previous transaction reader even with the new wheel. A v0.2.0 wheel
 uses the Python reader and per-vertex replacements for distinct weights.
 The adapter rejects older wheels missing `GROUP_PLANS` or `COORDINATED_EDITS`
 with `version`. Check your own module's API separately.

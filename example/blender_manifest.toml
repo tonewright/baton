@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 id = "baton_probe"
 name = "Baton Probe"
-version = "0.2.2"
+version = "0.2.3"
 tagline = "Exercise a synthetic Blender skin edit"
 maintainer = "Tonewright"
 type = "add-on"

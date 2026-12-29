@@ -44,6 +44,14 @@ class ProbePackage(unittest.TestCase):
         cls.extension = read_files(ROOT / "dist/baton_probe.zip")
         cls.files = read_files(io.BytesIO(cls.extension[cls.wheel]))
 
+    def test_release_versions(self):
+        manifest = tomllib.loads((PROBE / "blender_manifest.toml").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["version"], self.version)
+        for directory in (ROOT, ROOT / "deform"):
+            with self.subTest(crate=directory.name):
+                crate = tomllib.loads((directory / "Cargo.toml").read_text(encoding="utf-8"))
+                self.assertEqual(crate["package"]["version"], self.version)
+
     def test_extension(self):
         manifest = tomllib.loads((PROBE / "blender_manifest.toml").read_text(encoding="utf-8"))
         self.assertEqual(manifest["id"], "baton_probe")

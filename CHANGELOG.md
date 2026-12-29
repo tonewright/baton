@@ -1,30 +1,26 @@
 # Changelog
 
-## Unreleased
+## 0.2.3 — 2026-12-29
 
-- Reject inconsistent native deform layer metadata. Use RNA when build
-  identifiers are incomplete. Keep failed read diagnostics through recovery.
-- [Read live deform rows in Rust](docs/INTEGRATION.md#native-deform-reader)
-  for transaction checks on qualified Windows x64 Blender builds. Other
-  builds use streamed RNA checks. Both paths reduced peak memory in the
-  [comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022).
-  RNA can take longer than 0.2.2, especially for guarded batches.
-  No change to the exchange format.
-- Removed temporary BMeshes from transaction reads, including diagnostics
-  and recovery. The [RNA fallback](docs/PERFORMANCE.md#transaction-weight-checks)
-  uses bounded bulk reads on wide rows.
-- [Check transaction weights one vertex at a time](docs/PERFORMANCE.md#transaction-weight-checks)
-  during preflight, readback and recovery. Guard checks and group changes
-  use the same path. Public captures still return owned arrays.
-- Reduced memory and time for [sparse weight extraction](docs/MEMORY.md#sparse-weight-extraction)
-  during large captures in background Blender and the idle UI. Evaluated
-  meshes, low-memory reads and transactions keep their existing readers.
-- Read positions from the built-in point attribute and construct corner
-  triples directly when every face is triangular. Mixed meshes still use
-  Blender's tessellation.
-- Compare matching guard and edit snapshots in bounded blocks. Readback
-  also retains the observed sparse weights while merging the planned changes.
-  Exchange 1 and the public API are unchanged.
+- Accelerated [large mesh captures](docs/MEMORY.md#sparse-weight-extraction)
+  in background Blender and the idle UI. Eligible meshes copy only vertices
+  and weights into a temporary BMesh. Triangle-only meshes skip tessellation.
+  Public captures still own their arrays.
+- Removed temporary BMeshes from transaction preflight, source guards,
+  readback, diagnostics and recovery. Matching geometry is compared in
+  bounded blocks and weights are checked one vertex at a time.
+- Enabled [native deform reads](docs/INTEGRATION.md#native-deform-reader)
+  on two Windows x64 release builds of Blender 4.5.9 LTS and 5.1.2.
+  Other builds use streamed RNA. An inconsistent layer or failed native
+  read stops verification and preserves the diagnostic through recovery.
+- In the [comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
+  native capture through checked Revert took 30–42% less time. Both paths
+  reduced peak memory. RNA took 8–64% longer, with the largest cost in
+  guarded batches.
+- [Upgrade](docs/TRANSACTIONS.md#compatibility) by including the new
+  `deform` crate, rebuilding the wheel and replacing the matching adapter.
+  Restart Blender. Exchange 1, the public API and the Python ABI floor are
+  unchanged.
 
 ## 0.2.2 — 2026-12-28
 

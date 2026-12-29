@@ -45,7 +45,8 @@ pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 [Register Baton](docs/INTEGRATION.md#embed-baton) in your module and bundle its wheel and
 [baton.py](python/baton.py) in one extension ZIP. Pin the crate and adapter to the same commit.
-To upgrade, rebuild the wheel, replace the adapter and restart Blender.
+To upgrade, include the `deform` crate in the checkout, rebuild the wheel,
+replace the adapter and restart Blender.
 The [exchange and capability versions](docs/TRANSACTIONS.md#compatibility) are unchanged since v0.2.0.
 
 <details>
@@ -96,7 +97,9 @@ read the live weights without allocating a temporary BMesh. On
 Baton reads the deform layer directly in Rust. On a 100,000-vertex
 triangle mesh in Blender 5.1.2, median preflight fell from 313 ms with
 streamed RNA to 85 ms with the native reader. Added peak process commit
-stayed below 9.4 MiB. Other builds keep streamed RNA.
+stayed below 9.4 MiB. Other builds use streamed RNA. In the
+[comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
+both paths reduced peak memory, but RNA took longer on guarded batches.
 
 For large meshes in Blender's UI or background mode, Baton can copy just
 the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)
