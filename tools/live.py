@@ -70,6 +70,9 @@ def malformed():
     good = baton.capture(ob)
     guard = probe.adapter.guard(good)
     plan = native.prepare(good)[0]
+    missing = good.copy()
+    del missing["positions"]
+    refused("field", native.prepare, missing)
     pos = good["positions"]
     for code, key, wrong in (
         ("contract", "contract", 99),
@@ -99,6 +102,32 @@ def prepare(mesh):
     return native.prepare(baton.capture(mesh))[0]
 
 
+def short_columns():
+    # Start with exactly matching reused storage. A silent short read must
+    # fail even when the missing element would otherwise appear correct.
+    class Short:
+        def foreach_get(self, field, out):
+            out[:-1] = 0
+
+    for field, dtype in (("loop_start", np.intc), ("matrix_local", np.float32),
+                         ("select", np.bool_)):
+        refused("capture", baton._read_into, Short(), field, np.zeros(16, dtype))
+    # Check that a failed selection read cannot authorize a write.
+    mesh = fixture(rig)
+    adapter = probe.adapter
+    evidence = adapter.capture(mesh, selection=True)["selection"]
+    plan = prepare(mesh)
+    read = baton._read_into
+
+    def incomplete(rows, field, data):
+        read(Short() if field == "select" else rows, field, data)
+
+    with (patch.object(baton, "_read_into", incomplete),
+          patch.object(baton, "_write", side_effect=AssertionError) as write):
+        refused("capture", adapter.apply_many, [(mesh, plan, evidence)])
+        write.assert_not_called()
+
+
 def live_structure():
     """Compare the live path with the standard columns on the same revision."""
     from types import SimpleNamespace
@@ -125,6 +154,21 @@ def live_structure():
         state = current()
         assert guard._matches_live_structure(state)
         assert "face_offsets" in state
+
+    # Both readers must stop on inconsistent attribute lengths, even if
+    # reading coordinates through the original vertices would still match.
+    invalid = SimpleNamespace(domain="POINT", data_type="FLOAT_VECTOR", data=[])
+    fake = SimpleNamespace(is_evaluated=False, is_editmode=False, is_runtime_data=False,
+                           session_uid=mesh.data.session_uid, polygons=mesh.data.polygons,
+                           vertices=mesh.data.vertices, edges=mesh.data.edges, loops=mesh.data.loops,
+                           attributes={"position": invalid},
+                           calc_loop_triangles=mesh.data.calc_loop_triangles,
+                           loop_triangles=mesh.data.loop_triangles)
+    broken = current()
+    broken.mesh = fake
+    refused("capture", guard._matches_structure, broken)
+    with patch.dict(sys.modules, bpy=SimpleNamespace(app=bpy.app, types=SimpleNamespace(Mesh=type(fake)))):
+        refused("capture", guard._matches_live_structure, broken)
 
     state = current()
     assert guard._matches_live_structure(state) and plan._matches_live_structure(state, 0)
@@ -718,6 +762,17 @@ def native_transaction_rows():
         bpy.data.meshes.remove(duplicate)
     evaluated = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
     refused("capture", guard._check_live, evaluated.data)
+    if qualified:
+        # A runtime result can carry a UID without setting is_evaluated.
+        # Even with matching identity it must never need an address.
+        runtime = SimpleNamespace(is_evaluated=False, is_editmode=False, is_runtime_data=True,
+                                  session_uid=mesh.data.session_uid, vertices=mesh.data.vertices)
+        module = SimpleNamespace(app=bpy.app, types=SimpleNamespace(Mesh=type(runtime)))
+        with patch.dict(sys.modules, bpy=module):
+            assert guard._check_live(runtime) == "rna"
+            extra.remove([last])
+            refused("stale", guard._check_live, runtime)
+            extra.add([last], 15 / 16, "REPLACE")
     # Unknown, incomplete and differently typed host metadata must still
     # check every row through RNA. No Mesh type or address is available here.
     props = {k: getattr(bpy.app, k) for k in ("version", "build_type", "build_date", "build_time", "build_hash")}
@@ -1039,6 +1094,7 @@ def measure():
 
 malformed()
 matching_checks()
+short_columns()
 packed_parity()
 stale()
 rest_edit()
@@ -1056,6 +1112,7 @@ recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
 transactions = runpy.run_path(str(Path(__file__).with_name("transactions.py")))
 transactions["reader_failures"](probe.adapter, fixture, rig, weights)
+transactions["recovery_storage"](probe.adapter, fixture, rig, weights)
 other = transactions["foreign"](home)
 for low in (False, True):
     adapter = baton.Adapter(native, low_memory=low)

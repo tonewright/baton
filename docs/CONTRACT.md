@@ -146,8 +146,18 @@ individual bone matrices. An unavailable geometry reader can use this
 path independently of weight reader selection. An inconsistent address,
 failed copy or comparison error stops verification.
 
+The adapter initializes bulk RNA buffers for geometry, rest matrices and
+selection with invalid values. It rejects negative indices, NaNs and
+noncanonical boolean bytes after the read, before using the column.
+This catches missing elements even when RNA returns without an exception.
+Reading a lazy column can itself fail. The bridge preserves that exception
+and reports a missing field only for a key lookup failure.
+
 On [two Windows x64 builds](INTEGRATION.md#native-deform-reader) the
 wheel reads the live deform layer using a [read-only bridge](../deform/src/lib.rs).
+Both native readers require an original mesh outside Edit Mode with the
+expected session UID. Runtime data and a matching UID of zero make native
+reads unavailable. A conflicting identity on a qualified build is an error.
 It checks mesh identity, vertex count, layer counts, the type map and
 the selected layer's type. The single deform layer must have an active
 offset of zero. The [Windows copy](../deform/src/memory.rs) rejects

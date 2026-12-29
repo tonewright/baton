@@ -2,12 +2,19 @@
 use super::{COLUMN_BUFFER_WORDS, diagnostic};
 use crate::{Bone, CONTRACT, Edit, Error, Group, Matrix, Snapshot, Weights};
 use pyo3::buffer::{Element, PyBuffer};
+use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use pyo3::types::{PyMemoryView, PySlice};
 
 fn field<'py>(data: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-    data.get_item(key)
-        .map_err(|_| diagnostic(Error("field", format!("missing {key}"))))
+    // Lazy columns can fail during the RNA read. Preserve the actual error.
+    data.get_item(key).map_err(|err| {
+        if err.is_instance_of::<PyKeyError>(data.py()) {
+            diagnostic(Error("field", format!("missing {key}")))
+        } else {
+            err
+        }
+    })
 }
 
 fn buffer<T: Element>(

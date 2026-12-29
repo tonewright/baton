@@ -32,20 +32,39 @@ def _matrix(value):
     return tuple(map(tuple, value))
 
 
+def _read_into(rows, field, data):
+    if not data.size:
+        return
+    # RNA returns no element count. All-one bytes encode an invalid index,
+    # a NaN, or a noncanonical bool. A short read must never reuse old data.
+    raw = data.view(np.uint8)
+    raw.fill(0xff)
+    rows.foreach_get(field, data)
+    if data.dtype == np.bool_:
+        invalid = raw.max() > 1
+    elif data.dtype == np.float32:
+        invalid = np.isnan(data.min())
+    else:
+        invalid = data.min() < 0
+    if invalid:
+        raise ValueError("capture", f"incomplete or invalid RNA column {field}")
+
+
 def _read(rows, field, width=1, dtype=np.intc):
     # Blender expects C int on Windows, where int32 can export C long.
     data = np.empty(len(rows) * width, dtype=dtype)
-    if data.size:
-        rows.foreach_get(field, data)
+    _read_into(rows, field, data)
     return data if width == 1 else data.reshape(-1, width)
 
 
 def _attribute(mesh, name, domain, kind, rows, field, width, dtype=np.intc):
     # The built-in attribute storage supports a direct bulk copy on both hosts.
     attr = mesh.attributes.get(name)
-    if (attr is not None and attr.domain == domain and attr.data_type == kind
-            and len(attr.data) == len(rows)):
-        return _read(attr.data, "vector" if kind == "FLOAT_VECTOR" else "value", width, dtype)
+    if attr is not None and attr.domain == domain and attr.data_type == kind:
+        data = attr.data
+        if len(data) != len(rows):
+            raise ValueError("capture", f"inconsistent attribute length for {name}")
+        return _read(data, "vector" if kind == "FLOAT_VECTOR" else "value", width, dtype)
     return _read(rows, field, width, dtype)
 
 
@@ -239,8 +258,7 @@ class _CheckData(dict):
             return _attribute(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2)
         if key == "face_offsets":
             faces = np.empty(len(mesh.polygons) + 1, dtype=np.intc)
-            if len(mesh.polygons):
-                mesh.polygons.foreach_get("loop_start", faces[:-1])
+            _read_into(mesh.polygons, "loop_start", faces[:-1])
             faces[-1] = len(mesh.loops)
             self[key] = faces
             return faces
@@ -430,7 +448,7 @@ def _prefer_whole_group(run_count, total_bytes, written_bytes):
             and remaining < run_count * _ID_BYTES)
 
 
-def _partial_inverse(runs, chunks, vertex_count, size):
+def _inverse_selection(chunks, vertex_count, size):
     # One group at a time. Avoid a mesh-sized mask for a sparse prefix.
     sparse = vertex_count > _SET_BYTES_PER_ID * (size // _ID_BYTES)
     touched = set() if sparse else bytearray(vertex_count)
@@ -446,6 +464,20 @@ def _partial_inverse(runs, chunks, vertex_count, size):
             for start in range(0, len(vertices), _INVERSE_BLOCK_SIZE):
                 mask[vertices[start:start + _INVERSE_BLOCK_SIZE]] = True
     contains = touched.__contains__ if sparse else touched.__getitem__
+    return contains, mask
+
+
+def _partial_inverse(runs, chunks, vertex_count, size):
+    try:
+        selection = _inverse_selection(chunks, vertex_count, size)
+    except MemoryError:
+        selection = None
+    if selection is None:
+        # Selection is optional after the full journal check. No inverse
+        # run from this group has been consumed. Never retry a write.
+        yield from runs
+        return
+    contains, mask = selection
     for run in runs:
         group, value, raw = run
         if len(raw) <= _SHORT_RUN_BYTES:
@@ -460,7 +492,7 @@ def _partial_inverse(runs, chunks, vertex_count, size):
         for start in range(0, len(vertices), _INVERSE_BLOCK_SIZE):
             block = slice(start, start + _INVERSE_BLOCK_SIZE)
             v = vertices[block]
-            if sparse:
+            if mask is None:
                 keep = np.fromiter(map(contains, memoryview(v)), np.bool_, len(v))
             else:
                 keep = mask[v]
@@ -845,6 +877,11 @@ class _Step:
         self.written = _Journal(edit)
         self.phase = "groups" if self.names and not self.undo else "weights"
 
+    def release_batches(self):
+        # A retained BatchError traceback can keep all the steps alive.
+        # The immutable edit remains usable without the two packed copies.
+        self.forward = self.inverse = self.written = None
+
     def check(self, **kwargs):
         return self.adapter._check(self.ob, self.edit, **kwargs)
 
@@ -1134,6 +1171,10 @@ def _transaction(adapter, items, guards, direction, dry):
         return BatchResult("ok", tuple(statuses))
     except BaseException as exc:
         cause = _diagnostic(exc)
+        # Only started targets can need their prepared inverse. Relieve
+        # memory pressure before allocating recovery scratch.
+        for i in range(started, len(steps)):
+            steps[i].release_batches()
         if started and direction == "create_groups":
             errors = _inspect_additions(steps, statuses, started)
             code = "creation_failed"
@@ -1141,3 +1182,6 @@ def _transaction(adapter, items, guards, direction, dry):
             errors = _recover(steps, statuses, started, completed)
             code = ("rollback_failed" if errors else "rolled_back") if started else cause[0]
         raise BatchError(BatchResult(code, tuple(statuses), index, cause, guard_index, errors)) from exc
+    finally:
+        for i in range(started):
+            steps[i].release_batches()

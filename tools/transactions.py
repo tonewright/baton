@@ -161,6 +161,47 @@ def reader_failures(adapter, fixture, rig, weights):
         assert result.recovery[0][1] == ("transaction" if mode == "raise" else "stale")
 
 
+def recovery_storage(adapter, fixture, rig, weights):
+    """Keep the original exception alive while inspecting private batch storage."""
+    meshes = [fixture(rig, 3) for _ in range(3)]
+    plans = [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
+    original = [weights(m) for m in meshes]
+    write, init = baton._write, baton._Step.__init__
+    steps = []
+    calls = []
+
+    def observe(step, *args):
+        init(step, *args)
+        steps.append(step)
+
+    def released(step):
+        return step.written is step.forward is step.inverse is None
+
+    def interrupt(ob, runs, journal):
+        calls.append(ob)
+        if journal is None:
+            assert all(released(step) for step in steps[1:])
+            return write(ob, runs, None)
+        write(ob, runs[:1], journal)
+        raise RuntimeError("interrupted before the second target")
+
+    with (patch.object(baton._Step, "__init__", observe),
+          patch.object(baton, "_write", interrupt),
+          patch.object(baton, "_inverse_selection", side_effect=MemoryError) as select):
+        try:
+            adapter.apply_many(plans)
+        except baton.BatchError as exc:
+            assert exc.result.code == "rolled_back", exc.result
+            assert exc.result.statuses == ("restored", "untouched", "untouched")
+            assert len(steps) == 3 and all(released(step) for step in steps)
+        else:
+            raise AssertionError("expected interruption")
+        select.assert_called_once()
+    assert calls == [meshes[0], meshes[0]]
+    assert [weights(m) for m in meshes] == original
+    adapter.preflight_many(plans)
+
+
 def interrupt_at(method, plans, stop, *, guards=(), prefix=None):
     """Interrupt one target and verify the exact reverse order of recovery."""
     write = baton._write

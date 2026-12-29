@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Hardened live reads against incomplete RNA columns and inconsistent
+  geometry attribute lengths. Geometry and deform reads now share the same
+  original-mesh checks, including runtime data and session identity.
+- Reduced the packed data retained by failed batches. Recovery can skip
+  optional lookup and selection allocations under memory pressure while
+  still checking every journal entry and the complete live state.
+
 - Reduced [interrupted-write recovery](docs/TRANSACTIONS.md#failure-and-recovery)
   work. Journal verification uses two bits per planned destination and
   narrows lookups for long journals. After a full live comparison, rollback

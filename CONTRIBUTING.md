@@ -9,7 +9,8 @@ user interaction in the consuming extension.
 | Responsibility | Code |
 | --- | --- |
 | Snapshot metadata, geometry, group and weight validation | [Rust core](src/lib.rs) |
-| Approved group prefixes, weight deltas and expected rows during recovery | [Edit](src/edit.rs) |
+| Approved group prefixes, weight deltas and expected rows | [Edit](src/edit.rs) |
+| Journal validation, packed stages and temporary lookup index | [Recovery progress](src/edit/progress.rs) |
 | Python exchange columns and bounded comparison | [Buffers](src/python/buffers.rs) |
 | Live reader selection, RNA iteration and sparse packing | [Rows](src/python/rows.rs) |
 | Python types, diagnostics and packed write batches | [PyO3 bridge](src/python.rs) |

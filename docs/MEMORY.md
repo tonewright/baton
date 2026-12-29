@@ -33,10 +33,14 @@ immutable vertex bytes for finished runs and copies partial IDs on failure.
 An empty journal checks the entry state without allocating progress data.
 For a nonempty journal with `N` planned destinations, Rust holds
 `ceil(N / 4)` bytes for entry, base, middle or complete stages. A long
-journal also builds a temporary index over the sorted changes. It uses
+journal can also build a temporary index over the sorted changes. It uses
 at most `4 × (floor(N / 16) + 1)` bytes of offsets. The index is dropped
 before the live row comparison. These figures exclude the existing packed
 runs, Python binding arguments and allocator overhead.
+
+If the index allocation fails, Rust searches the sorted changes directly.
+If the required stage allocation fails, recovery reports `memory` and
+does not authorize an inverse for that target.
 
 After verification the adapter skips untouched groups and reuses complete
 groups from the prepared inverse. A nearly complete group with many
@@ -47,6 +51,11 @@ actual usage depends on the Python allocator. Filtering streams at most
 1,024 IDs and their corresponding values per output block. This trades
 some Python scratch space for fewer Blender calls. No selection data
 is used as evidence for subsequent verification.
+
+On failure the adapter releases packed batches and journals for unstarted
+targets before recovery and clears those references for started targets
+on exit. Keeping a `BatchError` alive can still retain the caller's plans
+and local variables from the failing call through its traceback.
 
 ## Sparse weight extraction
 

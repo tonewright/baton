@@ -75,6 +75,26 @@ fn release(app: &Bound<'_, PyAny>) -> PyResult<Option<layout::Layout>> {
     ))
 }
 
+// Gate every native read, including the second pass of a capture. A
+// modifier result can report is_evaluated == false yet still be runtime data.
+fn original_layout(mesh: &Bound<'_, PyAny>, uid: u64) -> PyResult<Option<layout::Layout>> {
+    let bpy = mesh.py().import("bpy")?;
+    let Some(layout) = release(&bpy.getattr("app")?)? else {
+        return Ok(None);
+    };
+    if !mesh.get_type().is(&bpy.getattr("types")?.getattr("Mesh")?)
+        || mesh.getattr("is_evaluated")?.is_truthy()?
+        || mesh.getattr("is_editmode")?.is_truthy()?
+        || mesh.getattr("session_uid")?.extract::<u64>()? != uid
+    {
+        return Err(ReadError::Identity.into());
+    }
+    if uid == 0 || mesh.getattr("is_runtime_data")?.is_truthy()? {
+        return Ok(None);
+    }
+    Ok(Some(layout))
+}
+
 /// A failed read is always an exception. Only an unavailable reader permits RNA.
 #[must_use]
 pub enum Visit {
@@ -130,16 +150,10 @@ fn layer(
     vertices: usize,
     groups: usize,
 ) -> PyResult<Option<Address>> {
-    let bpy = mesh.py().import("bpy")?;
-    let Some(layout) = release(&bpy.getattr("app")?)? else {
+    let Some(layout) = original_layout(mesh, uid)? else {
         return Ok(None);
     };
-    if !mesh.get_type().is(&bpy.getattr("types")?.getattr("Mesh")?)
-        || mesh.getattr("is_evaluated")?.is_truthy()?
-        || mesh.getattr("is_editmode")?.is_truthy()?
-        || vertices > i32::MAX as usize
-        || groups > i32::MAX as usize
-    {
+    if vertices > i32::MAX as usize || groups > i32::MAX as usize {
         return Err(ReadError::Identity.into());
     }
     // Keep the mesh alive. No more Python calls until the last row or error.

@@ -1,5 +1,5 @@
 //! Compare original RNA arrays in bounded blocks. Never retain their addresses.
-use crate::{Address, ReadError, release};
+use crate::{Address, ReadError, original_layout};
 use pyo3::prelude::*;
 
 /// Validated Exchange 1 columns from the reviewed original.
@@ -72,18 +72,7 @@ pub fn matches_geometry(
     uid: u64,
     g: Geometry<'_>,
 ) -> PyResult<Option<bool>> {
-    let bpy = mesh.py().import("bpy")?;
-    if release(&bpy.getattr("app")?)?.is_none() {
-        return Ok(None);
-    }
-    if !mesh.get_type().is(&bpy.getattr("types")?.getattr("Mesh")?)
-        || mesh.getattr("is_evaluated")?.is_truthy()?
-        || mesh.getattr("is_editmode")?.is_truthy()?
-        || mesh.getattr("session_uid")?.extract::<u64>()? != uid
-    {
-        return Err(ReadError::Identity.into());
-    }
-    if uid == 0 || mesh.getattr("is_runtime_data")?.is_truthy()? {
+    if original_layout(mesh, uid)?.is_none() {
         return Ok(None);
     }
     let faces = mesh.getattr("polygons")?;
@@ -111,7 +100,10 @@ pub fn matches_geometry(
             return Ok(None);
         }
         let data = attr.getattr("data")?;
-        Ok((data.len()? == count).then_some(data))
+        if data.len()? != count {
+            return Err(ReadError::Geometry.into());
+        }
+        Ok(Some(data))
     };
     let Some(positions) = attribute("position", "POINT", "FLOAT_VECTOR", g.positions.len())? else {
         return Ok(None);

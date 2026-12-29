@@ -40,6 +40,12 @@ Call `baton.clear_receipts()` in your extension's `unregister()` to remove
 the handler that tracks group ownership. Discard edits and guards on file
 load, undo, redo or module reload.
 
+When upgrading from 0.2.3, ship both components together. The new adapter
+can stage guarded batches with a 0.2.3 wheel using portable geometry checks.
+The older adapter does not request the new geometry checks or native
+capture with graph handlers. A mixed installation gets only the checks
+and fixes implemented in the components it loads.
+
 ## Edit one mesh
 
 Use `adapter.preflight(mesh, edit, "apply")` or `"revert"` to check a plan
@@ -243,10 +249,12 @@ journaled destinations from the prepared inverse. A vertex at either
 intermediate prefix also needs its entry value restored. Forward and
 inverse runs may have different weight boundaries, so selection uses
 group and vertex IDs. When most of a group with many short runs was
-written, Baton can replay that group's full inverse. The same comparison
-has proved the untouched entries already have their entry values.
-Recovery writes only direct
-replacements and removals. A failed inverse never starts another recovery.
+written, Baton can replay that group's full inverse. It can also do this
+if allocating the optional selection fails before the first inverse run
+for that group. The same comparison has proved the untouched entries
+already have their entry values. Recovery writes only direct replacements
+and removals. Baton never retries a failed write or starts another
+recovery after a failed inverse.
 Completed targets still receive their full inverses in reverse target order.
 Group resizing and ownership checks are unchanged. Baton verifies the
 entire restored state after the graph update and rechecks earlier

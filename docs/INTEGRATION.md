@@ -175,7 +175,9 @@ Ship the matching adapter and rebuilt wheel to enable
 [bounded geometry checks](CONTRACT.md#transaction-reads) during transactions.
 They use the same release allowlist as the deform reader. An older wheel,
 unknown build, runtime mesh or missing compatible built-in attribute uses
-the portable comparison. No additional handler or cache is required.
+the portable comparison. If a built-in attribute has the expected domain
+and type but the wrong length, both readers stop with `capture`.
+No additional handler or cache is required.
 
 The [geometry reader](../deform/src/geometry.rs) obtains live collection
 elements through RNA. Before qualifying another build, verify the polygon
@@ -207,6 +209,7 @@ the detail. Let unexpected Python exceptions propagate to your error handler.
 | `creation_failed` | Inspect group additions before continuing. Partial additions may remain. |
 | `rolled_back` | Report the failed write. Baton verified the state at entry to the operation. |
 | `rollback_failed` | Stop further writes. Preserve the error and inspect the scene for partial changes. |
+| `memory` in `result.recovery` | Baton could not allocate the required journal stages. Inspect the affected target before further edits. |
 
 A `baton.BatchError` also carries a [per-target report](TRANSACTIONS.md#failure-and-recovery).
 Use [coordinated edits](TRANSACTIONS.md#edit-several-meshes) for multiple
