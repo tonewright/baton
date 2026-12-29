@@ -69,11 +69,37 @@ the final target's packed runs required verified recovery in reverse order.
 
 ## Transaction weight checks
 
-The [native deform reader](INTEGRATION.md#native-deform-reader) reads
-the current weights of each vertex in one copy. It avoids per-membership
-Python objects and a temporary BMesh. Other builds use streamed RNA.
+The [native deform reader](INTEGRATION.md#native-deform-reader) groups
+nearby sparse rows into [bounded copies](MEMORY.md#choosing-a-reader).
+The benefit depends on how closely Blender allocated the rows. Widely
+scattered rows can still require one copy per nonempty vertex.
+The reader avoids per-membership Python objects and a temporary BMesh.
+Other builds use streamed RNA.
 The [capture options](MEMORY.md#choosing-a-reader) control preview and
 planning reads outside a transaction.
+
+`--profile` reports the native weight comparison separately from the
+complete transaction check. This includes reconstructing the expected
+rows from the journal during recovery. The weight timings exclude geometry,
+the graph refresh and inverse writes.
+
+On the 100,000-vertex triangle grid with 336,424 memberships, the
+current probe produced these medians in milliseconds after one warm-up
+and six measured rounds. Complete checks include geometry and metadata.
+The native column uses both accelerated geometry and batched weight
+reads. The last column times weights independently in a separate loop.
+Host load can vary between loops, so the columns are not additive.
+
+| Blender | Check | Streamed RNA | Native | Native weights only |
+| --- | --- | ---: | ---: | ---: |
+| 4.5.9 LTS | Preflight | 226.10 | 12.22 | 8.12 |
+| 4.5.9 LTS | Edited state | 211.20 | 12.49 | 9.07 |
+| 4.5.9 LTS | Recovery journal | 267.60 | 38.95 | 43.45 |
+| 5.1.2 | Preflight | 233.83 | 12.69 | 8.19 |
+| 5.1.2 | Edited state | 242.43 | 13.99 | 10.29 |
+| 5.1.2 | Recovery journal | 277.17 | 58.49 | 49.30 |
+
+### Previous single-row native reader
 
 On Windows x64, a 100,000-vertex triangle grid had 336,424 memberships.
 These medians include geometry and metadata checks. Each comparison

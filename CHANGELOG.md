@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Batched nearby native sparse weight reads on
+  [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader).
+  Verification checks every fresh row in vertex order. Initial native
+  captures with graph handlers also use the batched reader.
+
 - Accelerated [live geometry and rig checks](docs/CONTRACT.md#transaction-reads)
   on the two qualified Windows builds. Transactions compare geometry in
   bounded blocks and read bone rest matrices in bulk. The public snapshot

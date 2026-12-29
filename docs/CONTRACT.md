@@ -152,9 +152,17 @@ It checks mesh identity, vertex count, layer counts, the type map and
 the selected layer's type. The single deform layer must have an active
 offset of zero. The [Windows copy](../deform/src/memory.rs) rejects
 null, misaligned and overflowing ranges and requires an exact byte count.
-The bridge reads blocks of vertex descriptors and copies each nonempty
-row of group IDs and weights into reusable scratch. It sorts each row
-and uses the same comparison as the RNA reader. No Blender address is
+The [row reader](../deform/src/rows.rs) validates descriptors and orders
+nonempty copy requests by address within one bounded batch. It can copy
+disjoint neighbors together, including gaps of at most 16 bytes. It never
+extends a read beyond the outer row boundaries. Larger gaps and overlaps
+start new copies. The reader decodes only the exact byte range for each
+row. An incomplete copy aborts the batch before it can emit any rows.
+
+The reader visits every vertex in index order, including empty rows.
+It sorts each row by group and uses the same comparison as the RNA
+reader. This preserves the expected-row cursor for both the planned
+result and a partially completed write. No Blender address is
 cached between calls. The GIL stays held and the successful read loop
 never calls back into Python. A bad header, short copy, invalid row or
 failed comparison stops the check. A later successful read cannot clear

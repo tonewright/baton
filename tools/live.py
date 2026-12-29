@@ -641,15 +641,16 @@ def qualified_host():
 def native_transaction_rows():
     from types import SimpleNamespace
 
-    # Cross the native 64 KiB block boundary with both empty and wide rows.
+    # Cross both the row batching and capture count boundaries.
     mesh = fixture(rig, 1026)
     last = len(mesh.data.vertices) - 1
-    boundary = 4096
+    boundaries = (256, 4096)
+    probes = [v for boundary in boundaries for v in (boundary - 1, boundary)] + [last]
     for group in mesh.vertex_groups:
         group.remove([0])
     for i in range(16):
         extra = mesh.vertex_groups.new(name=f"layer{i}")
-        extra.add([boundary - 1, boundary, last], i / 16, "REPLACE")
+        extra.add(probes, i / 16, "REPLACE")
         extra.lock_weight = True
     adapter = baton.Adapter(native, low_memory=True)
     data = adapter.capture(mesh)
@@ -689,7 +690,10 @@ def native_transaction_rows():
             extra.add([last], 15 / 16, "REPLACE")
     with (patch.object(baton.bmesh, "new", side_effect=AssertionError),
           patch.object(baton, "_columns", side_effect=AssertionError)):
-        for i in (boundary - 1, boundary, last):
+        for i in probes:
+            # A single f32 step must fail even when every row count matches.
+            extra.add([i], 15 / 16 - 2**-24, "REPLACE")
+            refused("stale", guard._check_live, mesh.data)
             extra.remove([i])
             refused("stale", guard._check_live, mesh.data)
             extra.add([i], 15 / 16, "REPLACE")

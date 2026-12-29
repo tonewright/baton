@@ -250,7 +250,7 @@ def transaction_profile(mesh, edit, original):
     if edit._check_live(mesh.data, len(mesh.vertex_groups), False, None) == "native":
         readers.append(baton._Reader.LIVE)
 
-    def measure(name, run):
+    def measure(name, run, *, after=False, journal=None):
         samples = {reader: [] for reader in readers}
         for i in range(7):
             for reader in (readers if i % 2 else reversed(readers)):
@@ -262,6 +262,18 @@ def transaction_profile(mesh, edit, original):
         adapter._reader = readers[-1]
         print("Transaction", name, " / ".join(r.value for r in readers), "median ms",
               *(round(median(s), 2) for s in samples.values()), flush=True)
+        if baton._Reader.LIVE in readers:
+            # Isolate the weight comparison in the very same revision, including
+            # construction of the expected-row cursor for interrupted writes.
+            times = []
+            for i in range(7):
+                start = perf_counter()
+                progress = journal.progress() if journal is not None else None
+                reader = edit._check_live(mesh.data, len(mesh.vertex_groups), after, progress)
+                assert reader == "native"
+                if i:
+                    times.append((perf_counter() - start) * 1000)
+            print("Native weights", name, "median ms", round(median(times), 2), flush=True)
 
     measure("preflight", lambda: adapter.preflight(mesh, edit))
     for reader in readers:
@@ -274,7 +286,7 @@ def transaction_profile(mesh, edit, original):
             tracemalloc.stop()
         print("Transaction preflight", reader.value, "traced peak bytes", peak, flush=True)
     adapter.apply(mesh, edit)
-    measure("edited", lambda: adapter.preflight(mesh, edit, "revert"))
+    measure("edited", lambda: adapter.preflight(mesh, edit, "revert"), after=True)
     adapter.revert(mesh, edit)
     write, restore = baton._write, baton._Step.restore
 
@@ -286,7 +298,8 @@ def transaction_profile(mesh, edit, original):
 
     def recovery(step, completed):
         assert not completed and step.written.has_writes()
-        measure("journal", lambda: step.check(after=step.undo, journal=step.written))
+        measure("journal", lambda: step.check(after=step.undo, journal=step.written),
+                after=step.undo, journal=step.written)
         restore(step, completed)
 
     with (patch.object(baton, "_write", interrupt), patch.object(baton._Step, "restore", recovery)):

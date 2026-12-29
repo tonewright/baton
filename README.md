@@ -94,10 +94,11 @@ restores the weights and leaves those groups in place.
 [Transaction checks](docs/PERFORMANCE.md#transaction-weight-checks)
 read the live weights without allocating a temporary BMesh. On
 [two Windows x64 builds](docs/INTEGRATION.md#native-deform-reader)
-Baton reads the deform layer directly in Rust. On a 100,000-vertex
-triangle mesh in Blender 5.1.2, median preflight fell from 313 ms with
-streamed RNA to 85 ms with the native reader. Added peak process commit
-stayed below 9.4 MiB. Other builds use streamed RNA. In the
+Baton reads the deform layer directly in Rust, batching nearby rows
+within a [bounded scratch budget](docs/MEMORY.md#choosing-a-reader).
+On a 100,000-vertex triangle mesh in Blender 5.1.2, median preflight took
+12.7 ms with native geometry and weights and 233.8 ms with streamed RNA.
+Other builds use streamed RNA. In the
 [comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
 both paths reduced peak memory, but RNA took longer on guarded batches.
 

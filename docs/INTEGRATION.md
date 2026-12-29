@@ -230,6 +230,8 @@ python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 `--profile` times [triangle capture and matching checks](PERFORMANCE.md#authoring-capture-and-verification)
 and [transaction weight checks](PERFORMANCE.md#transaction-weight-checks)
 using full columns, streamed RNA and the native deform reader when available.
+On qualified builds it also times just the native sparse weight checks
+before a write, after Apply and during recovery.
 It also compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
 `--sparse-profile` isolates [sparse extraction](MEMORY.md#sparse-weight-extraction)

@@ -11,10 +11,15 @@ Use `baton.Adapter(native)` for faster initial captures. To skip the
 temporary BMesh on initial capture, use `baton.Adapter(native, low_memory=True)`.
 Both configurations [read live rows directly](PERFORMANCE.md#transaction-weight-checks)
 during preflight, guard checks, readback and recovery. The
-[native deform reader](INTEGRATION.md#native-deform-reader) copies up to
-64 KiB of vertex descriptors at once and reuses two row buffers for the
-original bytes and sorted pairs. Scratch depends on the widest row
-and the fixed block limit. It never includes a copy of the topology.
+[native deform reader](INTEGRATION.md#native-deform-reader) processes up
+to 256 vertices per batch. At full capacity the descriptors use 4 KiB
+and the copy requests and vertex ranges use 8 KiB together. The payload
+buffer grows on demand up to 16 KiB for ordinary batches, including any
+gaps. A row wider than that budget is copied on its own. Scratch therefore
+uses at most 12 KiB plus the larger of 16 KiB and the widest raw row,
+plus a reusable vector of decoded pairs and allocator overhead. Empty
+and single-membership rows need no decoded vector. Nothing is retained
+between checks.
 
 The RNA fallback keeps up to eight pairs of scratch buffers during one
 check. Each pair holds group IDs and weights for one row width, with
@@ -34,9 +39,10 @@ The reader counts memberships in blocks of vertex descriptors, allocates
 exactly `4 × (vertices + 1) + 8 × memberships` payload bytes and reopens
 the layer. It checks identity and layout again before reading and sorting
 each row into the three [owned columns](CONTRACT.md#capture-and-copy).
-The count pass reads no weight payload. No Blender address survives the
-allocation boundary. Only the current block and row scratch are needed
-in addition to the output.
+The count pass reads up to 64 KiB of descriptors at a time without
+reading any weight payload. Its scratch is released before allocating
+the output. No Blender address survives the allocation boundary.
+The fill pass uses the same bounded batches as transaction verification.
 
 An older wheel, unknown build, runtime mesh or initially missing deform
 layer keeps the usual BMesh path. An inconsistent layer, failed read,

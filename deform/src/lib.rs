@@ -5,14 +5,16 @@
 mod geometry;
 pub use geometry::{Geometry, matches_geometry};
 mod layout;
+mod rows;
 // Only the checked Windows copy needs FFI.
 #[allow(unsafe_code)]
 mod memory;
 
 use memory::Address;
-use pyo3::exceptions::{PyMemoryError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use rows::read_rows;
 
 #[derive(Debug, PartialEq)]
 enum ReadError {
@@ -110,7 +112,9 @@ pub fn membership_count(
         return Ok(None);
     };
     let mut total = 0usize;
-    descriptors(base, vertices, groups, |_, _, len| {
+    // The count pass has no payload or index scratch.
+    const COUNT_BLOCK: usize = 64 * 1024 / VERT;
+    descriptors::<COUNT_BLOCK>(base, vertices, groups, |_, _, len| {
         total += len;
         if total > i32::MAX as usize {
             return Err(PyValueError::new_err(("shape", "too many memberships")));
@@ -143,15 +147,15 @@ fn layer(
     Ok(layout.deform_layer(ptr, uid, vertices)?)
 }
 
-fn descriptors(
+// MDeformVert is { MDeformWeight *dw, int totweight, int flag }.
+const VERT: usize = 16;
+
+fn descriptors<const BLOCK: usize>(
     base: Address,
     vertices: usize,
     groups: usize,
     mut accept: impl FnMut(usize, Option<Address>, usize) -> PyResult<()>,
 ) -> PyResult<()> {
-    // MDeformVert is { MDeformWeight *dw, int totweight, int flag }.
-    const VERT: usize = 16;
-    const BLOCK: usize = 64 * 1024 / VERT;
     let mut block = vec![0; vertices.min(BLOCK) * VERT];
     for start in (0..vertices).step_by(BLOCK) {
         let chunk = &mut block[..(vertices - start).min(BLOCK) * VERT];
@@ -173,39 +177,6 @@ fn descriptors(
     Ok(())
 }
 
-fn read_rows(
-    base: Address,
-    vertices: usize,
-    groups: usize,
-    mut check: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
-) -> PyResult<()> {
-    const WEIGHT: usize = 8;
-    let mut bytes = Vec::new();
-    let mut row = Vec::new();
-    descriptors(base, vertices, groups, |i, storage, len| {
-        row.clear();
-        if let Some(storage) = storage {
-            let size = len * WEIGHT;
-            bytes
-                .try_reserve(size.saturating_sub(bytes.len()))
-                .map_err(|_| PyMemoryError::new_err("deform row bytes"))?;
-            row.try_reserve(len)
-                .map_err(|_| PyMemoryError::new_err("deform row values"))?;
-            bytes.resize(size, 0);
-            storage.read(0, &mut bytes)?;
-            row.extend(
-                bytes
-                    .as_chunks::<WEIGHT>()
-                    .0
-                    .iter()
-                    .map(|w| (int(w, 0), f32::from_bits(int(w, 4) as u32))),
-            );
-            row.sort_unstable_by_key(|x| x.0);
-        }
-        check(i, &row)
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,14 +188,8 @@ mod tests {
         for len in [1, 3, u32::MAX as usize] {
             let table = [weight.as_ptr() as usize, 1, 0, len];
             let base = Address::new::<usize>(table.as_ptr() as usize).unwrap();
-            let mut seen = 0;
-            let result = read_rows(base, 2, 2, |i, row| {
-                assert_eq!(i, 0);
-                assert_eq!(row, &[(1, 0.25)]);
-                seen += 1;
-                Ok(())
-            });
-            assert_eq!(seen, 1);
+            // Validate descriptors before publishing any row of this block.
+            let result = read_rows(base, 2, 2, |_, _| panic!("published a malformed block"));
             assert!(result.is_err());
         }
     }
