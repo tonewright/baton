@@ -1,4 +1,5 @@
 //! PyO3 utilities for inclusion in the consumer's cdylib. No global module.
+use crate::edit::ExpectedRows;
 use crate::{Bone, CONTRACT, Edit, Error, Group, Matrix, Snapshot, Weights};
 use pyo3::IntoPyObjectExt;
 use pyo3::buffer::{Element, PyBuffer};
@@ -207,6 +208,18 @@ fn matches_snapshot(
     groups: &[Group],
     result: Option<&Edit>,
 ) -> PyResult<bool> {
+    if !matches_structure(data, s, groups)? {
+        return Ok(false);
+    }
+    if let Some(edit) = result {
+        return Ok(edit.rows(true).check(&copy_weights(data)?).is_ok());
+    }
+    Ok(same(data, "offsets", b'i', 1, &s.weights.offsets)?
+        && same(data, "members", b'i', 1, &s.weights.groups)?
+        && same(data, "weights", b'f', 1, &s.weights.values)?)
+}
+
+fn matches_structure(data: &Bound<'_, PyAny>, s: &Snapshot, groups: &[Group]) -> PyResult<bool> {
     let m = metadata(data)?;
     if m.ids != s.ids
         || m.binding != s.binding
@@ -224,12 +237,7 @@ fn matches_snapshot(
     {
         return Ok(false);
     }
-    if let Some(edit) = result {
-        return Ok(edit.check_result_weights(&copy_weights(data)?).is_ok());
-    }
-    Ok(same(data, "offsets", b'i', 1, &s.weights.offsets)?
-        && same(data, "members", b'i', 1, &s.weights.groups)?
-        && same(data, "weights", b'f', 1, &s.weights.values)?)
+    Ok(true)
 }
 
 type Batch = (usize, Option<f32>, Py<PyBytes>);
@@ -322,6 +330,25 @@ fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
 
 #[pymethods]
 impl ReadGuard {
+    fn _matches_structure(&self, data: &Bound<'_, PyAny>) -> PyResult<bool> {
+        matches_structure(data, &self.0, &self.0.groups)
+    }
+
+    fn _check_rows(
+        &self,
+        vertices: &Bound<'_, PyAny>,
+        layer: &Bound<'_, PyAny>,
+        empty: bool,
+    ) -> PyResult<()> {
+        check_rows(
+            vertices,
+            layer,
+            empty,
+            ExpectedRows::original(&self.0.weights),
+            self.0.groups.len(),
+        )
+    }
+
     fn check(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
         if !matches_snapshot(data, &self.0, &self.0.groups, None)? {
             validated_copy(data)?;
@@ -334,26 +361,22 @@ impl ReadGuard {
     }
 }
 
-#[pymethods]
-impl CheckedEdit {
-    fn check_progress(
-        &self,
-        data: &Bound<'_, PyAny>,
-        undo: bool,
-        runs: Vec<(usize, Bound<'_, PyBytes>)>,
-    ) -> PyResult<()> {
-        self._check_partial(data, undo, runs, 0, &[], &[])
-    }
+type Progress<'py> = (
+    Vec<(usize, Bound<'py, PyBytes>)>,
+    usize,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+);
 
-    fn _check_partial(
+impl CheckedEdit {
+    fn progress(
         &self,
-        data: &Bound<'_, PyAny>,
         undo: bool,
         runs: Vec<(usize, Bound<'_, PyBytes>)>,
         group: usize,
         base: &[u8],
         middle: &[u8],
-    ) -> PyResult<()> {
+    ) -> PyResult<ExpectedRows<'_>> {
         if runs
             .iter()
             .map(|(_, ids)| ids.as_bytes())
@@ -376,13 +399,73 @@ impl CheckedEdit {
             .iter()
             .flat_map(|(group, ids)| vertices(*group, ids.as_bytes()));
         self.0
-            .check_progress_iter(
-                &validated_copy(data)?,
+            .progress_rows(
                 undo,
                 written,
                 vertices(group, base),
                 vertices(group, middle),
             )
+            .map_err(diagnostic)
+    }
+}
+
+#[pymethods]
+impl CheckedEdit {
+    fn _matches_structure(
+        &self,
+        data: &Bound<'_, PyAny>,
+        appended: Option<usize>,
+    ) -> PyResult<bool> {
+        let (s, original) = self.0.original();
+        let appended = appended.unwrap_or(self.0.additions().len());
+        if appended > self.0.additions().len() {
+            return Ok(false);
+        }
+        matches_structure(data, s, &s.groups[..original + appended])
+    }
+
+    fn _check_rows(
+        &self,
+        vertices: &Bound<'_, PyAny>,
+        layer: &Bound<'_, PyAny>,
+        empty: bool,
+        group_count: usize,
+        after: bool,
+        progress: Option<Progress<'_>>,
+    ) -> PyResult<()> {
+        let rows = if let Some((runs, group, base, middle)) = progress {
+            // During recovery "after" identifies the state at entry (undo).
+            self.progress(after, runs, group, base.as_bytes(), middle.as_bytes())?
+        } else {
+            self.0.rows(after)
+        };
+        check_rows(vertices, layer, empty, rows, group_count)
+    }
+
+    fn check_progress(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+    ) -> PyResult<()> {
+        self._check_partial(data, undo, runs, 0, &[], &[])
+    }
+
+    fn _check_partial(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+        group: usize,
+        base: &[u8],
+        middle: &[u8],
+    ) -> PyResult<()> {
+        let current = validated_copy(data)?;
+        self.0
+            .check_structure(&current, self.0.additions().len())
+            .map_err(diagnostic)?;
+        self.progress(undo, runs, group, base, middle)?
+            .check(&current.weights)
             .map_err(diagnostic)
     }
 
@@ -489,7 +572,73 @@ fn _deform_columns(
     groups: &Bound<'_, PyAny>,
     weights: &Bound<'_, PyAny>,
 ) -> PyResult<()> {
-    use pyo3::types::{PyList, PyString};
+    let mut ends = Column::default();
+    let mut ids = Column::default();
+    let mut values = Column::default();
+    let mut count = 0i32;
+    visit_rows(vertices, layer, row_count(py, vertices)?, |_, row| {
+        for &(g, w) in row {
+            count = count
+                .checked_add(1)
+                .ok_or_else(|| diagnostic(Error("shape", "too many memberships".into())))?;
+            ids.push(groups, g.to_ne_bytes())?;
+            values.push(weights, w.to_ne_bytes())?;
+        }
+        ends.push(offsets, count.to_ne_bytes())
+    })?;
+    ends.flush(offsets)?;
+    ids.flush(groups)?;
+    values.flush(weights)
+}
+
+fn check_rows(
+    vertices: &Bound<'_, PyAny>,
+    layer: &Bound<'_, PyAny>,
+    empty: bool,
+    mut expected: ExpectedRows<'_>,
+    group_count: usize,
+) -> PyResult<()> {
+    let stale = || {
+        diagnostic(Error(
+            "stale",
+            "memberships or weights changed, capture again".into(),
+        ))
+    };
+    let n = row_count(vertices.py(), vertices)?;
+    if n != expected.len() {
+        return Err(stale());
+    }
+    if empty {
+        // A missing BMesh deform layer represents one empty span per vertex.
+        for i in 0..expected.len() {
+            if !expected.matches(i, std::iter::empty()) {
+                return Err(stale());
+            }
+        }
+        return Ok(());
+    }
+    visit_rows(vertices, layer, n, |i, row| {
+        if expected.matches(i, row.iter().copied()) {
+            return Ok(());
+        }
+        // Matching rows inherit validation from the plan. Diagnose a bad
+        // observed row without ever accepting a second read in its place.
+        let mut last = -1;
+        for &(g, w) in row {
+            if g <= last || g as usize >= group_count {
+                return Err(diagnostic(Error(
+                    "membership",
+                    format!("vertex {i} needs strictly increasing valid groups, got {g}"),
+                )));
+            }
+            crate::check_weight(i, g as usize, w).map_err(diagnostic)?;
+            last = g;
+        }
+        Err(stale())
+    })
+}
+
+fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
     let threading = py.import("threading")?;
     if !threading
         .call_method0("current_thread")?
@@ -507,11 +656,18 @@ fn _deform_columns(
             "too many vertex offsets for exchange 1".into(),
         )));
     }
-    let mut ends = Column::default();
-    let mut ids = Column::default();
-    let mut values = Column::default();
+    Ok(n)
+}
+
+fn visit_rows(
+    vertices: &Bound<'_, PyAny>,
+    layer: &Bound<'_, PyAny>,
+    n: usize,
+    mut visit: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
+) -> PyResult<()> {
+    use pyo3::types::{PyList, PyString};
+    let py = vertices.py();
     let mut scratch = Vec::new();
-    let mut count = 0i32;
     let mut seen = 0;
     let row_attr = PyString::intern(py, "groups");
     let group = PyString::intern(py, "group");
@@ -542,14 +698,7 @@ fn _deform_columns(
             }
         }
         scratch.sort_unstable_by_key(|x| x.0);
-        for &(g, w) in &scratch {
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| diagnostic(Error("shape", "too many memberships".into())))?;
-            ids.push(groups, g.to_ne_bytes())?;
-            values.push(weights, w.to_ne_bytes())?;
-        }
-        ends.push(offsets, count.to_ne_bytes())?;
+        visit(i, &scratch)?;
         seen += 1;
     }
     if seen != n {
@@ -558,7 +707,5 @@ fn _deform_columns(
             "deform vertex count changed while reading mesh".into(),
         )));
     }
-    ends.flush(offsets)?;
-    ids.flush(groups)?;
-    values.flush(weights)
+    Ok(())
 }

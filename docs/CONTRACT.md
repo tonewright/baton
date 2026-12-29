@@ -100,7 +100,27 @@ checks against the original state also compare memberships this way.
 Checking the edited state copies the three sparse columns together for
 the merge with the planned changes. A mismatch triggers full validation
 for diagnostics and always fails, even if a subsequent read matches.
-Group mutation and partial-write recovery still use full owned copies.
+The dictionary methods for group mutation and partial-write recovery use
+full owned copies.
+
+### Transaction reads
+
+With the matching native module, the adapter [checks the live mesh](PERFORMANCE.md#transaction-weight-checks)
+at each transaction boundary. It reads the metadata and face offsets,
+compares the other geometry columns one at a time and releases the geometry
+before reading weights. It checks every vertex in index order against the
+original, the planned result or the state allowed by the write journal.
+This includes unchanged, locked and unmapped groups. Each sorted row must
+end at exactly the expected membership boundary. An explicit zero remains
+different from absence.
+
+The adapter always reads fresh rows. It never uses the vertex-copy operator
+inside a transaction. The default reader still builds a temporary BMesh
+with topology. The direct reader visits the original vertex collections.
+Neither builds full weight columns for matching checks. The first different
+row fails the check. A structural mismatch can still materialize the full
+snapshot to diagnose invalid input and cannot become a successful check.
+Older native modules retain the full capture path.
 
 ### Plan and apply
 

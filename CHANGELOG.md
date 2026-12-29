@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- [Check transaction weights one vertex at a time](docs/PERFORMANCE.md#transaction-weight-checks)
+  during preflight, readback and recovery. Guard checks and group changes
+  use the same path. Public captures still return owned arrays.
 - Reduced memory and time for [sparse weight extraction](docs/MEMORY.md#sparse-weight-extraction)
   during large captures in background Blender and the idle UI. Evaluated
   meshes, low-memory reads and transactions keep their existing readers.

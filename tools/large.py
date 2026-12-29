@@ -68,12 +68,12 @@ def sample(mesh, adapter):
         data = timed("capture", adapter.capture)(mesh)
         times["capture_cpu"] = thread_time() - start
     plan, times["convert"], times["transfer"] = native.prepare(data)
-    with (patch.object(baton, "capture", timed("recapture", baton.capture)),
+    with (patch.object(adapter, "_check", timed("verification", adapter._check)),
           patch.object(baton, "_write", timed("write", baton._write))):
         start = thread_time()
         timed("apply", adapter.apply)(mesh, plan)
         times["apply_cpu"] = thread_time() - start
-    times["other_apply"] = times["apply"] - times["recapture"] - times["write"]
+    times["other_apply"] = times["apply"] - times["verification"] - times["write"]
     return data, times
 
 
@@ -207,7 +207,8 @@ def interrupted_blocks(rig, adapter, refused):
             return block(write, group, ids, values, journal)
 
         changed = []
-        with patch.object(baton, "_write_block", inject):
+        with (patch.object(baton, "_write_block", inject),
+              patch.object(baton, "_columns", side_effect=AssertionError)):
             refused(code, method, mesh, edit)
         assert calls >= 3
         if conflict:
@@ -236,6 +237,61 @@ def interrupted_blocks(rig, adapter, refused):
     verify(adapter.capture(mesh), original)
     interrupt(adapter.apply, 2, "rollback_failed", first=True, silent=True)
     remove_grid(mesh)
+
+
+def transaction_profile(mesh, edit, original):
+    """Compare the two transaction paths in one wheel and graph revision."""
+    adapter = baton.Adapter(native)
+    assert adapter._stream
+
+    def measure(name, run):
+        samples = [[], []]
+        for i in range(7):
+            for stream in ((False, True) if i % 2 else (True, False)):
+                adapter._stream = stream
+                start = perf_counter()
+                run()
+                if i:
+                    samples[stream].append((perf_counter() - start) * 1000)
+        adapter._stream = True
+        print("Transaction", name, "columns / streamed median ms",
+              *(round(median(s), 2) for s in samples), flush=True)
+
+    measure("preflight", lambda: adapter.preflight(mesh, edit))
+    for stream in (False, True):
+        adapter._stream = stream
+        tracemalloc.start()
+        try:
+            adapter.preflight(mesh, edit)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        print("Transaction preflight", "streamed" if stream else "columns",
+              "traced peak bytes", peak, flush=True)
+    adapter.apply(mesh, edit)
+    measure("edited", lambda: adapter.preflight(mesh, edit, "revert"))
+    adapter.revert(mesh, edit)
+    write, restore = baton._write, baton._Step.restore
+
+    def interrupt(target, runs, journal):
+        if journal is None:
+            return write(target, runs, journal)
+        write(target, runs[:len(runs)//2], journal)
+        raise RuntimeError("interrupt for recovery profile")
+
+    def recovery(step, completed):
+        assert not completed and step.written.runs
+        measure("journal", lambda: step.check(after=step.undo, journal=step.written))
+        restore(step, completed)
+
+    with (patch.object(baton, "_write", interrupt), patch.object(baton._Step, "restore", recovery)):
+        try:
+            adapter.apply(mesh, edit)
+        except baton.BatchError as exc:
+            assert exc.result.code == "rolled_back" and "interrupt for recovery" in exc.result.cause[1], exc
+        else:
+            raise AssertionError("expected interrupted application")
+    verify(adapter.capture(mesh), original)
 
 
 def authoring(rig):
@@ -267,6 +323,7 @@ def authoring(rig):
         timings[name] = round(median(samples) * 1000, 3)
     print("Triangle mesh", len(original), "vertices, numeric bytes", payload,
           "median ms", timings, flush=True)
+    transaction_profile(mesh, edit, original)
     remove_grid(mesh)
 
 

@@ -152,14 +152,17 @@ def _copy_to_target(ob, target):
     return [g.name for g in target.vertex_groups] == [g.name for g in ob.vertex_groups]
 
 
-def _memberships(mesh, low_memory, pack, *, original=None):
+def _memberships(mesh, low_memory, pack, *, original=None, check=None):
     if low_memory:
+        if check is not None:
+            return check(mesh.vertices, None, False)
         return _columns(mesh.vertices, pack=pack)
     # BMDeformVert.items reads each variable-length row in C. Never write the
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
     try:
-        copied = original is not None and _can_copy_weights(original) and _copy_weights(bm, original)
+        copied = (check is None and original is not None
+                  and _can_copy_weights(original) and _copy_weights(bm, original))
         if not copied:
             # A scratch integer skips shape keys while keeping a missing
             # deform layer detectable. use_shape_key=False alone does not.
@@ -169,6 +172,8 @@ def _memberships(mesh, low_memory, pack, *, original=None):
         if len(bm.verts) != len(mesh.vertices):
             raise ValueError("identity", "deform layer vertex count changed while reading mesh")
         layer = bm.verts.layers.deform.active
+        if check is not None:
+            return check(bm.verts, layer, layer is None)
         if copied and layer is None:
             # Never infer an empty source from a missing temporary layer.
             return _columns(mesh.vertices, pack=pack)
@@ -191,7 +196,30 @@ def _original(ob, kind, *, check_layer=True):
         raise ValueError("identity", f"include {ob.name} in the active view layer")
 
 
-def _capture(ob, evaluated, writing, low_memory, refresh, pack):
+class _CheckData(dict):
+    """Provide one geometry column at a time to the synchronous Rust check."""
+
+    def __init__(self, mesh, faces, **fields):
+        super().__init__(fields)
+        self.mesh = mesh
+        self.faces = faces
+
+    def __missing__(self, key):
+        mesh = self.mesh
+        if key == "positions":
+            return _attribute(mesh, "position", "POINT", "FLOAT_VECTOR", mesh.vertices, "co", 3, np.float32)
+        if key == "edges":
+            return _attribute(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2)
+        if key == "face_offsets":
+            return self.faces
+        if key == "corners":
+            return _attribute(mesh, ".corner_vert", "CORNER", "INT", mesh.loops, "vertex_index", 1)
+        if key == "triangles":
+            return _triangles(mesh, self.faces)
+        raise KeyError(key)
+
+
+def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only):
     # Never carry a caller's evaluated RNA handle across a depsgraph update.
     if refresh:
         _original(ob, "MESH", check_layer=False)
@@ -212,7 +240,8 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack):
     mesh = source.data
     # Finish any graph refresh before collecting metadata and geometry.
     original = ob if refresh and not evaluated and not writing else None
-    offsets, members, weights = _memberships(mesh, low_memory, pack, original=original)
+    if not geometry_only:
+        offsets, members, weights = _memberships(mesh, low_memory, pack, original=original)
     binding = repr((mod.persistent_uid, mod.use_deform_preserve_volume, mod.use_multi_modifier))
     scene = bpy.context.scene
     ids = tuple(x.session_uid for x in (scene, ob, ob.data, rig, rig.data))
@@ -239,22 +268,22 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack):
     if len(mesh.polygons):
         mesh.polygons.foreach_get("loop_start", faces[:-1])
     faces[-1] = len(mesh.loops)
-    return dict(contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated, metres_per_unit=scale,
-                mesh_world=_matrix(source.matrix_world), rig_world=_matrix(rig.matrix_world),
-                bones=bones, groups=groups,
-                positions=_attribute(mesh, "position", "POINT", "FLOAT_VECTOR", mesh.vertices, "co", 3, np.float32),
-                edges=_attribute(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2),
-                face_offsets=faces,
-                corners=_attribute(mesh, ".corner_vert", "CORNER", "INT", mesh.loops, "vertex_index", 1),
-                triangles=_triangles(mesh, faces),
-                offsets=offsets, members=members, weights=weights)
+    data = _CheckData(mesh, faces, contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated,
+                      metres_per_unit=scale, mesh_world=_matrix(source.matrix_world),
+                      rig_world=_matrix(rig.matrix_world), bones=bones, groups=groups)
+    if geometry_only:
+        return data
+    # Public snapshots always own every column and never reference Blender.
+    return dict(data, positions=data["positions"], edges=data["edges"], face_offsets=faces, corners=data["corners"],
+                triangles=data["triangles"], offsets=offsets, members=members, weights=weights)
 
 
-def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True, _pack=None):
+def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True, _pack=None,
+            _geometry_only=False):
     """Read original base geometry or inspect a modifier result with no write correspondence."""
     _main()
     try:
-        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack)
+        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack, _geometry_only)
     except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
         raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
 
@@ -430,10 +459,58 @@ class Adapter:
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
         self._pack = getattr(native, "_deform_columns", None)
+        self._stream = self._pack is not None and hasattr(native.CheckedEdit, "_check_rows")
 
-    def _read(self, ob, *, evaluated=False, writing=False, refresh=False):
+    def _read(self, ob, *, evaluated=False, writing=False, refresh=False, geometry_only=False):
         return capture(ob, evaluated=evaluated, low_memory=self._low_memory,
-                       _writing=writing, _refresh=refresh, _pack=self._pack)
+                       _writing=writing, _refresh=refresh, _pack=self._pack, _geometry_only=geometry_only)
+
+    def _check(self, ob, plan, *, guard=False, after=False, prefix=None, journal=None):
+        stream = self._stream
+        state = self._read(ob, writing=not guard, geometry_only=stream)
+        ids = state["ids"]
+        if stream:
+            if guard:
+                matches = plan._matches_structure(state)
+                check = plan._check_rows
+            else:
+                # Intermediate writes always have the full palette. A group
+                # prefix has only the original weights, even during Revert.
+                appended = None if after or journal is not None else 0
+                if prefix is not None:
+                    appended = prefix
+                matches = plan._matches_structure(state, appended)
+                group_count = len(state["groups"])
+                progress = None if journal is None else (
+                    journal.runs, *(journal.partial or (0, b"", b"")))
+
+                def check(vertices, layer, empty):
+                    plan._check_rows(vertices, layer, empty, group_count, after, progress)
+
+            try:
+                if matches:
+                    # Release geometry before allocating the transaction BMesh.
+                    del state
+                    _memberships(ob.data, self._low_memory, self._pack, check=check)
+                    return ids
+                # Preserve the full validator's diagnostics on structural
+                # differences. A detected mismatch can never authorize a write.
+                state["offsets"], state["members"], state["weights"] = _memberships(
+                    ob.data, self._low_memory, self._pack)
+            except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
+                raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
+
+        if guard:
+            plan.check(state)
+        elif prefix is not None:
+            plan.check_prefix(state, prefix)
+        elif journal is not None:
+            journal.check(plan, state, after)
+        else:
+            plan.check(state, after)
+        if stream:
+            raise ValueError("stale", "snapshot changed during verification")
+        return ids
 
     def capture(self, ob, *, evaluated=False, selection=False):
         """Use the same membership reader as preflight, readback and rollback."""
@@ -581,14 +658,13 @@ class _Step:
         self.written = _Journal(edit)
         self.phase = "groups" if self.names and not self.undo else "weights"
 
-    def read(self):
-        return self.adapter._read(self.ob, writing=True)
+    def check(self, **kwargs):
+        return self.adapter._check(self.ob, self.edit, **kwargs)
 
     def begin(self):
-        state = self.read()
-        self.edit.check(state, self.undo)
+        ids = self.check(after=self.undo)
         _check_selection(self.ob, self.selection)
-        self.ids = state["ids"][1:3]  # Object and mesh session IDs for ownership checks.
+        self.ids = ids[1:3]  # Object and mesh session IDs for ownership checks.
         if self.names:
             self.count = len(self.names) if self.undo else 0
             self.addresses = _pointers(self.ob)
@@ -646,7 +722,7 @@ class _Step:
             if self.base:
                 groups.active_index = self.active
             self.ownership(False)
-        self.edit.check_prefix(self.read(), self.count)
+        self.check(prefix=self.count)
 
     def write(self):
         if self.create_only:
@@ -660,14 +736,14 @@ class _Step:
         self.phase = "weights"
         _write(self.ob, self.forward, self.written)
         if self.names and self.undo:
-            self.edit.check_prefix(self.read(), self.count)
+            self.check(prefix=self.count)
             # Keep this phase through readback. Once removed, these groups
             # must be recreated before the weights can be restored.
             self.phase = "groups"
             self.resize(False)
 
     def verify(self, after, *, initial=False, reviewed=False):
-        self.edit.check(self.read(), after)
+        self.check(after=after)
         self.ownership(after and not initial)
         if reviewed:
             _check_selection(self.ob, self.selection)
@@ -678,12 +754,11 @@ class _Step:
         if completed:
             self.verify(not self.undo)
         else:
-            state = self.read()
-            self.ownership(False)
             if self.phase == "groups":
-                self.edit.check_prefix(state, self.count)
+                self.check(prefix=self.count)
             else:
-                self.written.check(self.edit, state, self.undo)
+                self.check(after=self.undo, journal=self.written)
+            self.ownership(False)
         if self.phase == "groups" and self.undo:
             # Recreate the removed suffix before restoring its memberships.
             self.resize(True)
@@ -694,7 +769,7 @@ class _Step:
             return
         _write(self.ob, self.inverse, None)
         if self.names and not self.undo:
-            self.edit.check_prefix(self.read(), self.count)
+            self.check(prefix=self.count)
             self.resize(False)
 
 
@@ -798,7 +873,7 @@ def _transaction(adapter, items, guards, direction, dry):
     def sources():
         nonlocal guard_index
         for guard_index, (ob, guard, selection) in enumerate(dependencies):
-            guard.check(adapter._read(ob))
+            adapter._check(ob, guard, guard=True)
             _check_selection(ob, selection)
         guard_index = None
 

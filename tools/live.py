@@ -375,6 +375,57 @@ def background_weights():
         assert not len(adapter.capture(empty)["members"])
 
 
+def transaction_rows():
+    # Neither a matching check nor a conflict in the last row should need
+    # the three materialized columns. Check guards and both edit directions.
+    for low in (False, True):
+        adapter = baton.Adapter(native, low_memory=low)
+        mesh, source = fixture(rig, 3), fixture(rig, 3)
+        original = weights(mesh)
+        plan = native.prepare(adapter.capture(mesh))[0]
+        guard = adapter.guard(adapter.capture(source))
+        guards = [(source, guard)]
+        tip = mesh.vertex_groups["tip"]
+        with patch.object(baton, "_columns", side_effect=AssertionError):
+            adapter.preflight(mesh, plan)
+            tip.remove([3])  # Absent and explicit zero differ.
+            refused("stale", adapter.preflight, mesh, plan)
+            tip.add([3], 0., "REPLACE")
+            source.vertex_groups["mask"].add([11], 0.25, "REPLACE")
+            with patch.object(baton, "_write", side_effect=AssertionError):
+                refused("stale", adapter.apply_many, [(mesh, plan)], guards=guards)
+            source.vertex_groups["mask"].add([11], 0.125, "REPLACE")
+            adapter.apply_many([(mesh, plan)], guards=guards)
+            adapter.revert_many([(mesh, plan)], guards=guards)
+            write = baton._write
+
+            def interrupt(target, runs, journal):
+                if journal is None:
+                    return write(target, runs, journal)
+                write(target, runs[:1], journal)
+                raise RuntimeError("interrupt after a completed run")
+
+            with patch.object(baton, "_write", interrupt):
+                refused("rolled_back", adapter.apply, mesh, plan)
+        assert weights(mesh) == original
+
+    # Exercise exact row boundaries and identity independently of Blender's
+    # own constraints on corrupt group indices, duplicate entries and NaNs.
+    from types import SimpleNamespace as Record
+    rows = [Record(index=v.index, groups=list(v.groups)) for v in source.data.vertices]
+    guard._check_rows(rows, None, False)
+    refused("identity", guard._check_rows, rows[::-1], None, False)
+    refused("stale", guard._check_rows, rows, None, True)
+    refused("stale", guard._check_rows, rows[:-1], None, False)
+    with patch.object(baton.threading, "current_thread", return_value=object()):
+        refused("thread", guard._check_rows, rows, None, False)
+    for code, group, weight in (("membership", 1, 0.5), ("membership", 4, 0.5),
+                                ("weight", 0, float("nan")), ("stale", 0, 0.0)):
+        rows[-1].groups.append(Record(group=group, weight=weight))
+        refused(code, guard._check_rows, rows, None, False)
+        rows[-1].groups.pop()
+
+
 def column_checks():
     from types import SimpleNamespace as Record
 
@@ -433,6 +484,7 @@ def capture_parity():
     original = weights(mesh)
     for adapter in (probe.adapter, direct):
         snapshot = baton.capture(mesh, _pack=check_layers)
+        assert type(snapshot) is dict
         plan = native.prepare(snapshot)[0]
         assert snapshot["positions"][2, 2] == 0
         assert snapshot["edges"].tolist() == [list(e.vertices) for e in data.edges]
@@ -602,6 +654,7 @@ stale()
 rest_edit()
 empty_columns()
 background_weights()
+transaction_rows()
 column_checks()
 capture_parity()
 triangle_capture()

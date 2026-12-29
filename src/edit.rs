@@ -73,15 +73,109 @@ pub struct Edit {
     changes: Vec<Delta>,
 }
 
+// A forward cursor over the immutable plan. Both live Blender rows and
+// owned snapshots use this merge, including partially written blocks.
+pub(crate) struct ExpectedRows<'a> {
+    old: &'a Weights,
+    changes: &'a [Delta],
+    next: usize,
+    progress: Option<(bool, Vec<Option<Stage>>)>,
+}
+
+impl<'a> ExpectedRows<'a> {
+    pub(crate) fn original(old: &'a Weights) -> Self {
+        Self {
+            old,
+            changes: &[],
+            next: 0,
+            progress: None,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.old.offsets.len() - 1
+    }
+
+    // Called once per vertex in order. Only validated original offsets
+    // index the plan. Exhaust each observed row, including empty rows.
+    pub(crate) fn matches(
+        &mut self,
+        vertex: usize,
+        mut observed: impl Iterator<Item = (i32, f32)>,
+    ) -> bool {
+        let old = self.old;
+        let mut k = old.offsets[vertex] as usize;
+        let end = old.offsets[vertex + 1] as usize;
+        while let Some(c) = self.changes.get(self.next)
+            && c.vertex as usize == vertex
+        {
+            while k < end && old.groups[k] < c.group {
+                if observed.next() != Some((old.groups[k], old.values[k])) {
+                    return false;
+                }
+                k += 1;
+            }
+            k += usize::from(c.before.value().is_some());
+            let weight = match &self.progress {
+                None => c.after,
+                Some((undo, done)) => match done[self.next] {
+                    None => c.destination(!undo),
+                    Some(stage) => stage.weight(c.destination(*undo)),
+                },
+            };
+            self.next += 1;
+            if let Some(weight) = weight.value()
+                && observed.next() != Some((c.group, weight))
+            {
+                return false;
+            }
+        }
+        for j in k..end {
+            if observed.next() != Some((old.groups[j], old.values[j])) {
+                return false;
+            }
+        }
+        observed.next().is_none()
+    }
+
+    pub(crate) fn check(mut self, current: &Weights) -> Result<()> {
+        if current.offsets.len() != self.len() + 1
+            || current.offsets[0] != 0
+            || current.groups.len() != current.values.len()
+            || current.offsets[self.len()] as usize != current.groups.len()
+        {
+            return Err(Edit::stale_weights());
+        }
+        for (vertex, span) in current.offsets.windows(2).enumerate() {
+            let range = span[0] as usize..span[1] as usize;
+            let groups = current
+                .groups
+                .get(range.clone())
+                .ok_or_else(Edit::stale_weights)?;
+            let row = groups
+                .iter()
+                .copied()
+                .zip(current.values[range].iter().copied());
+            if !self.matches(vertex, row) {
+                return Err(Edit::stale_weights());
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Edit {
     #[cfg(feature = "python")]
     pub(crate) fn original(&self) -> (&Snapshot, usize) {
         (&self.before, self.original_groups)
     }
 
-    #[cfg(feature = "python")]
-    pub(crate) fn check_result_weights(&self, current: &Weights) -> Result<()> {
-        self.check_weights(current, |_, c| c.after)
+    pub(crate) fn rows(&self, after: bool) -> ExpectedRows<'_> {
+        let mut rows = ExpectedRows::original(&self.before.weights);
+        if after {
+            rows.changes = &self.changes;
+        }
+        rows
     }
 
     /// Validate the original and bind changes to its exact state.
@@ -192,7 +286,7 @@ impl Edit {
     pub fn check(&self, current: &Snapshot, after: bool) -> Result<()> {
         self.check_structure(current, if after { self.additions().len() } else { 0 })?;
         if after && !self.changes.is_empty() {
-            return self.check_weights(&current.weights, |_, c| c.after);
+            return self.rows(true).check(&current.weights);
         }
         if current.weights != self.before.weights {
             return Err(Self::stale_weights());
@@ -205,58 +299,6 @@ impl Edit {
             "stale",
             "memberships or weights changed, capture again".into(),
         )
-    }
-
-    // Merge the original rows and selected deltas directly against the
-    // observed stream. Only the validated original supplies slice indices.
-    fn check_weights(
-        &self,
-        current: &Weights,
-        expected: impl Fn(usize, &Delta) -> WeightKey,
-    ) -> Result<()> {
-        let old = &self.before.weights;
-        if current.offsets.len() != old.offsets.len()
-            || current.offsets[0] != 0
-            || current.groups.len() != current.values.len()
-        {
-            return Err(Self::stale_weights());
-        }
-        let mut observed = current
-            .groups
-            .iter()
-            .copied()
-            .zip(current.values.iter().copied());
-        let mut pending = self.changes.iter().enumerate().peekable();
-        for (vertex, span) in old.offsets.windows(2).enumerate() {
-            let mut k = span[0] as usize;
-            let end = span[1] as usize;
-            while let Some((i, c)) = pending.next_if(|(_, c)| c.vertex as usize == vertex) {
-                while k < end && old.groups[k] < c.group {
-                    if observed.next() != Some((old.groups[k], old.values[k])) {
-                        return Err(Self::stale_weights());
-                    }
-                    k += 1;
-                }
-                k += usize::from(c.before.value().is_some());
-                if let Some(weight) = expected(i, c).value()
-                    && observed.next() != Some((c.group, weight))
-                {
-                    return Err(Self::stale_weights());
-                }
-            }
-            for j in k..end {
-                if observed.next() != Some((old.groups[j], old.values[j])) {
-                    return Err(Self::stale_weights());
-                }
-            }
-            if current.offsets[vertex + 1] as usize != current.groups.len() - observed.len() {
-                return Err(Self::stale_weights());
-            }
-        }
-        if observed.len() != 0 {
-            return Err(Self::stale_weights());
-        }
-        Ok(())
     }
 
     /// Planned groups in append order.
@@ -290,18 +332,18 @@ impl Edit {
         undo: bool,
         written: &[(usize, i32)],
     ) -> Result<()> {
-        self.check_progress_iter(current, undo, written.iter().copied(), [], [])
+        self.check_structure(current, self.additions().len())?;
+        self.progress_rows(undo, written.iter().copied(), [], [])?
+            .check(&current.weights)
     }
 
-    pub(crate) fn check_progress_iter(
+    pub(crate) fn progress_rows(
         &self,
-        current: &Snapshot,
         undo: bool,
         written: impl Iterator<Item = (usize, i32)>,
         base: impl IntoIterator<Item = (usize, i32)>,
         middle: impl IntoIterator<Item = (usize, i32)>,
-    ) -> Result<()> {
-        self.check_structure(current, self.additions().len())?;
+    ) -> Result<ExpectedRows<'_>> {
         let mut done = vec![None; self.changes.len()];
         let entries = written
             .map(|id| (id, Stage::Full))
@@ -322,13 +364,12 @@ impl Edit {
         }
         // Derive intermediate values from the immutable plan. The journal
         // identifies completed calls, never supplies replacement weights.
-        self.check_weights(&current.weights, |i, c| match done[i] {
-            None => c.destination(!undo),
-            Some(stage) => stage.weight(c.destination(undo)),
-        })
+        let mut rows = self.rows(true);
+        rows.progress = Some((undo, done));
+        Ok(rows)
     }
 
-    fn check_structure(&self, current: &Snapshot, appended: usize) -> Result<()> {
+    pub(crate) fn check_structure(&self, current: &Snapshot, appended: usize) -> Result<()> {
         let s = &self.before;
         let field = if current.evaluated {
             "evaluated mesh"

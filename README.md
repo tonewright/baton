@@ -90,6 +90,12 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
+During [transaction checks](docs/PERFORMANCE.md#transaction-weight-checks),
+Baton compares each vertex's weights directly with the plan. On a
+100,000-vertex triangle mesh, peak Python allocations during preflight
+fell from 11.8 to 3.0 MiB. Blender's native BMesh is separate. Use
+`low_memory=True` to avoid that allocation as well.
+
 For large meshes in Blender's UI or background mode, Baton can copy just
 the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)
 in the Blender 5.1.2 UI, extraction took 93 ms instead of 132 ms and added

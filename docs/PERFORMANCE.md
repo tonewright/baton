@@ -1,5 +1,39 @@
 # Performance
 
+## Transaction weight checks
+
+The [profile command](INTEGRATION.md#reproduce-the-profiles) compares full
+weight columns with direct row comparison in the same native module. The
+default BMesh reader runs on a triangular grid of 100,000 vertices and
+336,424 memberships. Each value is the median of six timed runs after a
+warm-up, alternating which path runs first. These Windows x64 measurements
+include reading the mesh and checking the plan.
+
+| Blender | Preflight | Check edited state | Check interrupted write |
+| --- | ---: | ---: | ---: |
+| 4.5.9 LTS | 144.80 → 145.46 ms | 143.40 → 133.57 ms | 182.74 → 161.79 ms |
+| 5.1.2 | 142.99 → 134.75 ms | 143.02 → 137.65 ms | 192.58 → 178.75 ms |
+
+Preflight checks the original state. Preflight for Revert checks the
+edited state with the same comparison used for Apply readback. The last
+column measures journal verification after half the forward runs completed.
+It excludes inverse writes and the final check. The probe finishes recovery
+and verifies the restored rows against a dense reference. Timings vary with
+load. The 4.5 preflight result was effectively flat.
+
+Separate `tracemalloc` runs measured 11.8 → 3.0 MiB peak Python allocations
+during preflight on both hosts. The adapter can release each geometry
+column after comparison, retaining face offsets for triangulation. It then
+compares one sorted weight row at a time. This avoids building 3,091,396
+bytes of sparse columns on this fixture, plus any Rust copy needed to
+check an edited or interrupted state. Recovery still needs one byte per
+planned destination to track write progress.
+
+These Python peaks exclude native allocations, including the temporary
+BMesh and the retained Rust edit. The [direct reader](MEMORY.md#choosing-a-reader)
+avoids copying topology during weight extraction. Both readers keep all
+transaction checks and graph update boundaries.
+
 ## Authoring capture and verification
 
 The [profile command](INTEGRATION.md#reproduce-the-profiles) includes a
