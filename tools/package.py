@@ -13,6 +13,8 @@ import sys
 import tomllib
 import zipfile
 
+from events import emit
+
 ROOT = Path(__file__).resolve().parents[1]
 PROBE = ROOT / "example"
 TAG = "cp311-abi3-win_amd64"
@@ -113,7 +115,7 @@ def build():
         "THIRD_PARTY_NOTICES.txt": notices(),
         path: wheel(module, version, binary),
     }))
-    print(dest)
+    emit("probe_built", archive=dest.name, version=version, tag=TAG)
 
 
 if __name__ == "__main__":

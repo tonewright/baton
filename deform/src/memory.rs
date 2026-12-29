@@ -15,7 +15,7 @@ unsafe extern "system" {
 }
 
 // These are integer addresses, never Rust references into Blender storage.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct Address(usize);
 
 impl Address {
@@ -31,6 +31,10 @@ impl Address {
             .try_into()
             .unwrap();
         Self::new::<T>(usize::from_ne_bytes(bytes))
+    }
+
+    pub(super) fn distance_from(self, base: Self) -> usize {
+        self.0 - base.0
     }
 
     pub(super) fn read(self, offset: usize, dst: &mut [u8]) -> Result<(), ReadError> {

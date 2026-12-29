@@ -32,7 +32,13 @@ python tools/check.py $env:BLENDER_45 $env:BLENDER_51
 under `.work` for each executable. It creates separate resource, config,
 script, extension and data directories before launching Blender with factory
 startup, offline mode and automatic script execution disabled. The probe
-has no panel. Look for `Baton live checks passed` once per Blender version.
+has no panel. Look for one `probe_passed` event per run.
+
+Baton tools emit one JSON object per event alongside Blender and Cargo
+output. Filter for `"source":"baton"`. Each record has `level` and `event`.
+Metrics include their units in the field name. A null peak delta means a
+previous allocation masked the measurement. Check the process exit status
+to detect failure.
 
 To run the [interactive checks](../tools/interactive.py), add `--interactive`
 to the last command. Each run opens a separate Blender window, saves a
@@ -94,6 +100,19 @@ your own `prepare` function and expose your product API version.
    `baton::python::CheckedEdit`. Map errors with `baton::python::diagnostic`.
    The probe adds two timing values to its return tuple for measurement.
 
+#### Share a reviewed donor
+
+For a source used by several plans, accept a `&baton::python::ReadGuard`
+from your module in the PyO3 entry point. Call `guard.snapshot()` to get an
+`Arc<Snapshot>` before detaching, as in the [probe](../example/src/lib.rs).
+This shares the validated original with the guard. No Blender handle or
+Python buffer crosses into the planner. Continue to capture and validate
+each writable target separately.
+
+The shared value identifies the reviewed input only. Use
+[guarded staging](TRANSACTIONS.md#stage-several-edits-from-one-source)
+for every new Blender action and keep selection evidence separately.
+
 ### 3. Package and apply
 
 Copy `baton.py` beside [your extension initializer](../example/__init__.py).
@@ -137,7 +156,11 @@ build, verify the offsets and lengths in the SDNA of a file written by
 that build. Check the Mesh, ID, CustomData, CustomDataLayer, MDeformVert
 and MDeformWeight definitions and the RNA group accessor. Run the native
 and RNA parity checks, interrupted writes and UI checks on the new host.
-Unlisted builds and builds with incomplete identifying metadata use RNA.
+Unlisted builds and builds with incomplete identifying metadata use RNA
+for transaction checks. Ordinary captures with dependency graph handlers
+use the [existing BMesh fallback](MEMORY.md#sparse-weight-extraction)
+on those builds. To enable direct capture, update both the vendored
+adapter and the consumer's wheel. No callback changes are required.
 
 The [layout checks](../deform/src/layout.rs) follow Blender's
 [4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesdna/DNA_meshdata_types.h)
@@ -152,10 +175,50 @@ only on the current Blender process. Windows checks accessibility.
 The layout checks and synchronous main-thread contract are still required.
 The bridge never writes through a Blender address.
 
+### Live geometry
+
+Ship the matching adapter and rebuilt wheel to enable
+[bounded geometry checks](CONTRACT.md#transaction-reads) during transactions.
+They use the same release allowlist as the deform reader. An older wheel,
+unknown build, runtime mesh or missing compatible built-in attribute uses
+the portable comparison. If a built-in attribute has the expected domain
+and type but the wrong length, both readers stop with `capture`.
+No additional handler or cache is required.
+
+The [geometry reader](../deform/src/geometry.rs) obtains live collection
+elements through RNA. Before qualifying another build, verify the polygon
+and loop triangle accessors in
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesrna/intern/rna_mesh.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/makesrna/intern/rna_mesh.cc)
+against that build. Check attribute array access in
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesrna/intern/rna_attribute.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/makesrna/intern/rna_attribute.cc)
+as well. Confirm element widths, domains, contiguous storage and bulk
+rest-matrix ordering with the live tests. The reader checks array lengths
+and endpoint spacing and uses a private scratch buffer per comparison.
+
 ## Handle failures
 
-For a Baton `ValueError(code, detail)`, branch on `exc.args[0]` and show
-the detail. Let unexpected Python exceptions propagate to your error handler.
+Branch on codes. Display the detail and retain the original exception
+for debugging. Rust exposes `Error::code()` and `Error::detail()`. Tuple
+access still works. In Python, `baton.diagnostic(exc)` reads both native
+and adapter failures. Existing `ValueError(code, detail)` handlers work
+unchanged. Rust errors and Python diagnostics display as `[code] detail`.
+
+```python
+try:
+    adapter.apply_many(targets, guards=guards)
+except baton.BatchError as exc:
+    report = exc.result
+    show_failure(report.code, report.cause.detail, report.statuses)
+    for issue in report.recovery:
+        show_recovery(issue.target_index, issue.code, issue.detail)
+    raise
+```
+
+The embedded library leaves logging to the consumer. Use separate fields
+for the outcome, original cause and recovery issues. Avoid formatting
+arbitrary exception objects during recovery.
 
 | Code | Suggested response |
 | --- | --- |
@@ -170,6 +233,8 @@ the detail. Let unexpected Python exceptions propagate to your error handler.
 | `creation_failed` | Inspect group additions before continuing. Partial additions may remain. |
 | `rolled_back` | Report the failed write. Baton verified the state at entry to the operation. |
 | `rollback_failed` | Stop further writes. Preserve the error and inspect the scene for partial changes. |
+| `memory` | Free memory. Inspect the recovery report before retrying a write. |
+| `transaction` | Check the original exception and inspect target statuses. |
 
 A `baton.BatchError` also carries a [per-target report](TRANSACTIONS.md#failure-and-recovery).
 Use [coordinated edits](TRANSACTIONS.md#edit-several-meshes) for multiple
@@ -193,10 +258,13 @@ python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 `--profile` times [triangle capture and matching checks](PERFORMANCE.md#authoring-capture-and-verification)
 and [transaction weight checks](PERFORMANCE.md#transaction-weight-checks)
 using full columns, streamed RNA and the native deform reader when available.
+On qualified builds it also times just the native sparse weight checks
+before a write, after Apply and during recovery.
 It also compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
 `--sparse-profile` isolates [sparse extraction](MEMORY.md#sparse-weight-extraction)
-on the 200k keyed grid with full and vertex-only BMesh inputs. Adding
+on the 200k keyed grid with full and vertex-only BMesh inputs. It also
+compares complete captures under a dependency graph observer. Adding
 `--interactive` runs the profile in Blender's UI event loop.
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.

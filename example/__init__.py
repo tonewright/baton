@@ -8,7 +8,7 @@ adapter = baton.Adapter(native)
 
 def register():
     if getattr(native, "API", None) != 1:
-        raise ValueError("version", "install the matching probe wheel and adapter together")
+        raise baton.BatonError("version", "install the matching probe wheel and adapter together")
 
 
 def unregister():

@@ -2,12 +2,30 @@
 use super::{COLUMN_BUFFER_WORDS, diagnostic};
 use crate::{Bone, CONTRACT, Edit, Error, Group, Matrix, Snapshot, Weights};
 use pyo3::buffer::{Element, PyBuffer};
+use pyo3::exceptions::PyKeyError;
 use pyo3::prelude::*;
 use pyo3::types::{PyMemoryView, PySlice};
 
+// Keep Python context in the exception chain, outside the display detail.
+fn caused_by(py: Python<'_>, error: Error, cause: PyErr) -> PyErr {
+    let failure = diagnostic(error);
+    failure.set_cause(py, Some(cause));
+    failure
+}
+
+fn copy_error(py: Python<'_>, name: &str, cause: PyErr) -> PyErr {
+    caused_by(py, Error("copy", format!("cannot copy {name}")), cause)
+}
+
 fn field<'py>(data: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-    data.get_item(key)
-        .map_err(|_| diagnostic(Error("field", format!("missing {key}"))))
+    // Lazy columns can fail during the RNA read. Preserve the actual error.
+    data.get_item(key).map_err(|err| {
+        if err.is_instance_of::<PyKeyError>(data.py()) {
+            caused_by(data.py(), Error("field", format!("missing {key}")), err)
+        } else {
+            err
+        }
+    })
 }
 
 fn buffer<T: Element>(
@@ -26,13 +44,14 @@ fn checked_buffer<T: Element>(
     width: usize,
 ) -> PyResult<PyBuffer<T>> {
     let b = PyBuffer::<T>::get(value).map_err(|e| {
-        diagnostic(Error(
-            "dtype",
-            format!(
-                "{key} needs aligned native {} elements ({e})",
-                format as char
+        caused_by(
+            value.py(),
+            Error(
+                "dtype",
+                format!("{key} needs aligned native {} elements", format as char),
             ),
-        ))
+            e,
+        )
     })?;
     if b.format().to_bytes() != [format] {
         return Err(diagnostic(Error(
@@ -71,14 +90,14 @@ fn table<T: Element + Default, const N: usize>(
     let b = buffer::<T>(data, key, format, N)?;
     let mut out = vec![[T::default(); N]; b.shape()[0]];
     b.copy_to_slice(data.py(), out.as_flattened_mut())
-        .map_err(|e| diagnostic(Error("copy", format!("{key}: {e}"))))?;
+        .map_err(|e| copy_error(data.py(), key, e))?;
     Ok(out)
 }
 
 fn column<T: Element>(data: &Bound<'_, PyAny>, key: &str, format: u8) -> PyResult<Vec<T>> {
     buffer::<T>(data, key, format, 1)?
         .to_vec(data.py())
-        .map_err(|e| diagnostic(Error("copy", format!("{key}: {e}"))))
+        .map_err(|e| copy_error(data.py(), key, e))
 }
 
 type BoneRow = (String, Option<usize>, bool, Matrix, f64);
@@ -87,7 +106,7 @@ type GroupRow = (String, Option<usize>, bool);
 /// Copy under the GIL, releasing every buffer export before returning.
 /// Call [`Snapshot::validate`] before consuming any indices.
 pub fn copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
-    let mut s = metadata(data)?;
+    let mut s = metadata(data, false)?;
     s.positions = table(data, "positions", b'f')?;
     s.edges = table(data, "edges", b'i')?;
     s.face_offsets = column(data, "face_offsets", b'i')?;
@@ -106,12 +125,16 @@ fn copy_weights(data: &Bound<'_, PyAny>) -> PyResult<Weights> {
 }
 
 // Numeric columns are filled by copy or compared one at a time during verification.
-fn metadata(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
+fn metadata(data: &Bound<'_, PyAny>, bulk_rest: bool) -> PyResult<Snapshot> {
     macro_rules! read {
         ($name:literal,$t:ty) => {
-            field(data, $name)?
-                .extract::<$t>()
-                .map_err(|e| diagnostic(Error("field", format!("invalid {}: {e}", $name))))?
+            field(data, $name)?.extract::<$t>().map_err(|e| {
+                caused_by(
+                    data.py(),
+                    Error("field", concat!("invalid ", $name).into()),
+                    e,
+                )
+            })?
         };
     }
     if read!("contract", u32) != CONTRACT {
@@ -127,16 +150,40 @@ fn metadata(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
         metres_per_unit: read!("metres_per_unit", f64),
         mesh_world: read!("mesh_world", Matrix),
         rig_world: read!("rig_world", Matrix),
-        bones: read!("bones", Vec<BoneRow>)
-            .into_iter()
-            .map(|(name, parent, deform, rest, length)| Bone {
-                name,
-                parent,
-                deform,
-                rest,
-                length,
-            })
-            .collect(),
+        bones: if bulk_rest {
+            let headers = read!("bone_headers", Vec<(String, Option<usize>, bool, f64)>);
+            let matrices = table::<f32, 16>(data, "bone_rest", b'f')?;
+            if headers.len() != matrices.len() {
+                return Err(diagnostic(Error(
+                    "capture",
+                    "rest bone count changed".into(),
+                )));
+            }
+            headers
+                .into_iter()
+                .zip(matrices)
+                .map(|((name, parent, deform, length), m)| Bone {
+                    name,
+                    parent,
+                    deform,
+                    length,
+                    // Blender's bulk RNA property is column-major. Widen each
+                    // component exactly before comparing the Exchange 1 rows.
+                    rest: std::array::from_fn(|r| std::array::from_fn(|c| f64::from(m[c * 4 + r]))),
+                })
+                .collect()
+        } else {
+            read!("bones", Vec<BoneRow>)
+                .into_iter()
+                .map(|(name, parent, deform, rest, length)| Bone {
+                    name,
+                    parent,
+                    deform,
+                    rest,
+                    length,
+                })
+                .collect()
+        },
         groups: read!("groups", Vec<GroupRow>)
             .into_iter()
             .map(|(name, bone, locked)| Group { name, bone, locked })
@@ -163,7 +210,7 @@ fn same<T: Element + PartialEq + Default>(
 ) -> PyResult<bool> {
     let py = data.py();
     let view = PyMemoryView::from(&field(data, name)?)
-        .map_err(|e| diagnostic(Error("dtype", format!("{name}: {e}"))))?;
+        .map_err(|e| caused_by(py, Error("dtype", format!("{name} needs a buffer")), e))?;
     let b = checked_buffer::<T>(&view, name, format, width)?;
     if b.item_count() != expected.len() {
         return Ok(false);
@@ -172,10 +219,7 @@ fn same<T: Element + PartialEq + Default>(
     // and safe PyO3 copies keep mutable Python storage out of Rust slices.
     let rows = COLUMN_BUFFER_WORDS / width;
     if b.shape()[0] <= rows {
-        return Ok(b
-            .to_vec(py)
-            .map_err(|e| diagnostic(Error("copy", format!("{name}: {e}"))))?
-            == expected);
+        return Ok(b.to_vec(py).map_err(|e| copy_error(py, name, e))? == expected);
     }
     let mut scratch = vec![T::default(); rows * width];
     for (i, chunk) in expected.chunks(rows * width).enumerate() {
@@ -184,7 +228,7 @@ fn same<T: Element + PartialEq + Default>(
         let values = &mut scratch[..chunk.len()];
         PyBuffer::<T>::get(&part)?
             .copy_to_slice(py, values)
-            .map_err(|e| diagnostic(Error("copy", format!("{name}: {e}"))))?;
+            .map_err(|e| copy_error(py, name, e))?;
         if values != chunk {
             return Ok(false);
         }
@@ -217,17 +261,69 @@ pub(super) fn matches_structure(
     s: &Snapshot,
     groups: &[Group],
 ) -> PyResult<bool> {
-    let m = metadata(data)?;
+    matches_columns(data, s, groups, false)
+}
+
+fn matches_columns(
+    data: &Bound<'_, PyAny>,
+    s: &Snapshot,
+    groups: &[Group],
+    live: bool,
+) -> PyResult<bool> {
+    let m = metadata(data, false)?;
     if s.metadata_difference(&m, groups).is_some()
         || !same(data, "positions", b'f', 3, s.positions.as_flattened())?
         || !same(data, "edges", b'i', 2, s.edges.as_flattened())?
-        || !same(data, "face_offsets", b'i', 1, &s.face_offsets)?
         || !same(data, "corners", b'i', 1, &s.corners)?
-        || !same(data, "triangles", b'i', 3, s.triangles.as_flattened())?
+        || !same(data, "face_offsets", b'i', 1, &s.face_offsets)?
     {
         return Ok(false);
     }
-    Ok(true)
+    // The adapter derives these triples from the live face spans. All
+    // offsets and corners just matched. Owned inputs still supply triples.
+    if live
+        && !data.contains("triangles")?
+        && s.face_offsets.windows(2).all(|span| span[1] - span[0] == 3)
+    {
+        return Ok(s
+            .triangles
+            .as_flattened()
+            .iter()
+            .copied()
+            .eq(0..s.corners.len() as i32));
+    }
+    same(data, "triangles", b'i', 3, s.triangles.as_flattened())
+}
+
+pub(super) fn matches_live_structure(
+    data: &Bound<'_, PyAny>,
+    s: &Snapshot,
+    groups: &[Group],
+) -> PyResult<bool> {
+    super::rows::main_thread(data.py())?;
+    if field(data, "ids")?.extract::<[u64; 5]>()? != s.ids {
+        return Ok(false);
+    }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(matches) = native_geometry(data, s)? {
+        return Ok(matches
+            && s.metadata_difference(&metadata(data, true)?, groups)
+                .is_none());
+    }
+    matches_columns(data, s, groups, true)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn native_geometry(data: &Bound<'_, PyAny>, s: &Snapshot) -> PyResult<Option<bool>> {
+    use baton_deform::{Geometry, matches_geometry};
+    let geometry = Geometry {
+        positions: &s.positions,
+        edges: &s.edges,
+        face_offsets: &s.face_offsets,
+        corners: &s.corners,
+        triangles: &s.triangles,
+    };
+    matches_geometry(&data.getattr("mesh")?, s.ids[2], geometry)
 }
 
 pub(super) fn validated_copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {

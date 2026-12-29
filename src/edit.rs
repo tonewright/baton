@@ -1,3 +1,6 @@
+mod progress;
+use progress::Progress;
+
 use crate::{Error, Group, Result, Snapshot, Weights, check_weight};
 
 const MAX_GROUP_NAME_BYTES: usize = 63;
@@ -26,27 +29,6 @@ impl WeightKey {
 
     fn value(self) -> Option<f32> {
         self.0.checked_sub(1).map(f32::from_bits)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum Stage {
-    Full,
-    Base,
-    Middle,
-}
-
-impl Stage {
-    fn weight(self, destination: WeightKey) -> WeightKey {
-        // Match the two nine-bit steps in Python's _write_block.
-        const BASE_SCALE: f32 = (1 << 9) as f32;
-        const MIDDLE_SCALE: f32 = BASE_SCALE * BASE_SCALE;
-        let scale = match self {
-            Self::Full => return destination,
-            Self::Base => BASE_SCALE,
-            Self::Middle => MIDDLE_SCALE,
-        };
-        WeightKey::new(destination.value().map(|w| (w * scale).floor() / scale))
     }
 }
 
@@ -79,7 +61,7 @@ pub(crate) struct ExpectedRows<'a> {
     old: &'a Weights,
     changes: &'a [Delta],
     next: usize,
-    progress: Option<(bool, Vec<Option<Stage>>)>,
+    progress: Option<Progress>,
 }
 
 impl<'a> ExpectedRows<'a> {
@@ -101,6 +83,11 @@ impl<'a> ExpectedRows<'a> {
         &self.old.offsets
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn expects_original(&self) -> bool {
+        self.changes.is_empty() && self.progress.is_none()
+    }
+
     // Called once per vertex in order. Only validated original offsets
     // index the plan. Exhaust each observed row, including empty rows.
     fn matches(&mut self, vertex: usize, mut observed: impl Iterator<Item = (i32, f32)>) -> bool {
@@ -119,10 +106,7 @@ impl<'a> ExpectedRows<'a> {
             k += usize::from(c.before.value().is_some());
             let weight = match &self.progress {
                 None => c.after,
-                Some((undo, done)) => match done[self.next] {
-                    None => c.destination(!undo),
-                    Some(stage) => stage.weight(c.destination(*undo)),
-                },
+                Some(progress) => progress.weight(self.next, c),
             };
             self.next += 1;
             if let Some(weight) = weight.value()
@@ -371,28 +355,13 @@ impl Edit {
         base: impl IntoIterator<Item = (usize, i32)>,
         middle: impl IntoIterator<Item = (usize, i32)>,
     ) -> Result<ExpectedRows<'_>> {
-        let mut done = vec![None; self.changes.len()];
-        let entries = written
-            .map(|id| (id, Stage::Full))
-            .chain(base.into_iter().map(|id| (id, Stage::Base)))
-            .chain(middle.into_iter().map(|id| (id, Stage::Middle)));
-        for ((group, vertex), stage) in entries {
-            let i = self
-                .changes
-                .binary_search_by_key(&(vertex, group), |c| (c.vertex, c.group as usize))
-                .map_err(|_| Error("progress", "unplanned destination".into()))?;
-            if !matches!(stage, Stage::Full) && self.changes[i].destination(undo).value().is_none()
-            {
-                return Err(Error("progress", "cannot split a removal".into()));
-            }
-            if done[i].replace(stage).is_some() {
-                return Err(Error("progress", "repeated destination".into()));
-            }
-        }
+        let Some(done) = Progress::from_writes(&self.changes, undo, written, base, middle)? else {
+            return Ok(self.rows(undo));
+        };
         // Derive intermediate values from the immutable plan. The journal
         // identifies completed calls, never supplies replacement weights.
         let mut rows = self.rows(true);
-        rows.progress = Some((undo, done));
+        rows.progress = Some(done);
         Ok(rows)
     }
 
@@ -448,24 +417,7 @@ impl Edit {
 
 #[cfg(test)]
 mod tests {
-    use super::{Delta, Stage, WeightKey};
-
-    #[test]
-    fn exact_write_prefixes_fit_the_existing_progress_budget() {
-        assert_eq!(size_of::<Option<Stage>>(), size_of::<bool>());
-        for exp in 1..127 {
-            for mantissa in [0, 1, 0x123456, 0x7ffffe, 0x7fffff] {
-                let w = f32::from_bits(exp << 23 | mantissa);
-                let key = WeightKey::new(Some(w));
-                let base = Stage::Base.weight(key).value().unwrap();
-                let middle = Stage::Middle.weight(key).value().unwrap();
-                assert!(base <= middle && middle <= w);
-                assert_eq!((base + (middle - base)).to_bits(), middle.to_bits());
-                assert_eq!((middle + (w - middle)).to_bits(), w.to_bits());
-                assert_eq!(Stage::Full.weight(key), key);
-            }
-        }
-    }
+    use super::{Delta, WeightKey};
 
     #[test]
     fn compact_deltas_preserve_absence_and_exact_weight_bits() {

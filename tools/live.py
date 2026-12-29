@@ -14,7 +14,9 @@ import numpy as np
 from bl_ext.user_default import baton_probe as probe
 from bl_ext.user_default.baton_probe import baton, native
 
-fixtures = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+events = runpy.run_path(str(Path(__file__).with_name("events.py")))
+emit, load = events["emit"], events["load"]
+fixtures = load("fixtures.py")
 home = fixtures["initialize"](background=True)
 linked, armature, fixture, weights = (fixtures[name] for name in ("linked", "armature", "fixture", "weights"))
 
@@ -63,11 +65,24 @@ def malformed():
         refused("thread", baton.capture, ob)
         refused("thread", baton._columns, [], pack=native._deform_columns)
         refused("thread", probe.adapter.apply, ob, edit)
+        refused("thread", probe.adapter.check_guard, ob, object())
+        refused("thread", probe.adapter.preflight_many, [(ob, edit)])
     refused("edit_type", probe.adapter.apply, ob, object())
     refused("version", baton.Adapter, object())
     good = baton.capture(ob)
     guard = probe.adapter.guard(good)
     plan = native.prepare(good)[0]
+    missing = good.copy()
+    del missing["positions"]
+    try:
+        native.prepare(missing)
+    except ValueError as exc:
+        issue = baton.diagnostic(exc)
+        assert issue == exc.args == ("field", "missing positions")
+        assert str(issue) == "[field] missing positions"
+        assert isinstance(exc.__cause__, KeyError)
+    else:
+        raise AssertionError("accepted missing positions")
     pos = good["positions"]
     for code, key, wrong in (
         ("contract", "contract", 99),
@@ -95,6 +110,144 @@ def malformed():
 
 def prepare(mesh):
     return native.prepare(baton.capture(mesh))[0]
+
+
+def short_columns():
+    # Start with exactly matching reused storage. A silent short read must
+    # fail even when the missing element would otherwise appear correct.
+    class Short:
+        def foreach_get(self, field, out):
+            out[:-1] = 0
+
+    for field, dtype in (("loop_start", np.intc), ("matrix_local", np.float32),
+                         ("select", np.bool_)):
+        refused("capture", baton._read_into, Short(), field, np.zeros(16, dtype))
+    # Check that a failed selection read cannot authorize a write.
+    mesh = fixture(rig)
+    adapter = probe.adapter
+    evidence = adapter.capture(mesh, selection=True)["selection"]
+    plan = prepare(mesh)
+    read = baton._read_into
+
+    def incomplete(rows, field, data):
+        read(Short() if field == "select" else rows, field, data)
+
+    with (patch.object(baton, "_read_into", incomplete),
+          patch.object(baton, "_write", side_effect=AssertionError) as write):
+        refused("capture", adapter.apply_many, [(mesh, plan, evidence)])
+        write.assert_not_called()
+
+
+def live_structure():
+    """Compare the live path with the standard columns on the same revision."""
+    from types import SimpleNamespace
+
+    # One more quad than fits in a 64 KiB corner block.
+    mesh = fixture(rig, 4097)
+    adapter = probe.adapter
+    data = adapter.capture(mesh)
+    guard = adapter.guard(data)
+    plan = native.prepare(data)[0]
+
+    def current():
+        return baton.capture(mesh, _refresh=False, _geometry_only=True)
+
+    state = current()
+    assert guard._matches_structure(state) and plan._matches_structure(state, 0)
+    assert state["bones"] == data["bones"]
+    if not hasattr(guard, "_matches_live_structure"):
+        return
+    with patch.object(baton.threading, "current_thread", return_value=object()):
+        refused("thread", guard._matches_live_structure, state)
+    # A missing build qualification must use ordinary RNA even with a new wheel.
+    with patch.dict(sys.modules, bpy=SimpleNamespace(app=SimpleNamespace())):
+        state = current()
+        assert guard._matches_live_structure(state)
+        assert "face_offsets" in state
+
+    # Both readers must stop on inconsistent attribute lengths, even if
+    # reading coordinates through the original vertices would still match.
+    invalid = SimpleNamespace(domain="POINT", data_type="FLOAT_VECTOR", data=[])
+    fake = SimpleNamespace(is_evaluated=False, is_editmode=False, is_runtime_data=False,
+                           session_uid=mesh.data.session_uid, polygons=mesh.data.polygons,
+                           vertices=mesh.data.vertices, edges=mesh.data.edges, loops=mesh.data.loops,
+                           attributes={"position": invalid},
+                           calc_loop_triangles=mesh.data.calc_loop_triangles,
+                           loop_triangles=mesh.data.loop_triangles)
+    broken = current()
+    broken.mesh = fake
+    refused("capture", guard._matches_structure, broken)
+    with patch.dict(sys.modules, bpy=SimpleNamespace(app=bpy.app, types=SimpleNamespace(Mesh=type(fake)))):
+        refused("capture", guard._matches_live_structure, broken)
+
+    state = current()
+    assert guard._matches_live_structure(state) and plan._matches_live_structure(state, 0)
+    if "face_offsets" in state:
+        assert not qualified_host()
+        return
+    # An unmodified live read uses the bulk rest column and no geometry columns.
+    with (patch.object(baton, "_attribute", side_effect=AssertionError),
+          patch.object(baton, "_triangles", side_effect=AssertionError),
+          patch.object(baton, "_columns", side_effect=AssertionError)):
+        adapter.check_guard(mesh, guard)
+        adapter.preflight(mesh, plan)
+        # A bad matrix export must abort without retrying a different reader.
+        with patch.object(baton, "_read", return_value=np.empty((1, 16), np.float32)):
+            refused("capture", adapter.apply, mesh, plan)
+    np.testing.assert_array_equal(state["bone_rest"].reshape(-1, 4, 4).transpose(0, 2, 1),
+                                  [b[3] for b in data["bones"]])
+    # Test changes in the last block, including valid noncanonical triangles.
+    for key in ("positions", "edges", "corners", "triangles"):
+        column = data[key].copy()
+        if key in ("edges", "triangles"):
+            column[-1, -2:] = column[-1, -2:][::-1]
+        elif key == "positions":
+            column[-1, 0] = np.nextafter(column[-1, 0], np.float32(np.inf))
+        else:
+            column[-1] -= 1
+        different = adapter.guard(dict(data, **{key: column}))
+        assert not different._matches_structure(current())
+        assert not different._matches_live_structure(current())
+    # Same counts, but a triangle and a pentagon replace the last two quads.
+    offsets, tris = data["face_offsets"].copy(), data["triangles"].copy()
+    offsets[-2] -= 1
+    tris[-4:] = offsets[-3] + np.array([(0, 1, 2), (3, 4, 5), (3, 5, 6), (3, 6, 7)])
+    different = adapter.guard(dict(data, face_offsets=offsets, triangles=tris))
+    assert not different._matches_live_structure(current())
+    rest = state["bone_rest"]
+    rest[-1, 12] = np.nextafter(rest[-1, 12], np.float32(np.inf))
+    state["bone_rest"] = rest
+    assert not guard._matches_live_structure(state)
+    # Even a diagnostic reread matching the original cannot clear a mismatch.
+    read = baton._read
+    with patch.object(baton, "_read", lambda rows, field, *args:
+                      rest if field == "matrix_local" else read(rows, field, *args)):
+        refused("stale", adapter.preflight, mesh, plan)
+    state.mesh = ob.data
+    refused("capture", guard._matches_live_structure, state)
+    # The next check must reread the same live mesh and rig, with unchanged counts.
+    with patch.object(baton, "_write", side_effect=AssertionError):
+        mesh.data.vertices[-1].co.x += 1
+        refused("stale", adapter.apply, mesh, plan)
+        mesh.data.vertices[-1].co.x -= 1
+        rig.data.bones["helper"].use_deform = True
+        try:
+            refused("stale", adapter.check_guard, mesh, guard)
+        finally:
+            rig.data.bones["helper"].use_deform = False
+    adapter.preflight(mesh, plan)
+
+    # A roll edit changes only the rest basis, keeping hierarchy and lengths.
+    previous = bpy.context.view_layer.objects.active
+    other_rig = armature()
+    target = fixture(other_rig)
+    original = adapter.guard(adapter.capture(target))
+    bpy.ops.object.mode_set(mode="EDIT")
+    other_rig.data.edit_bones["tip"].roll += 0.125
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.objects.active = previous
+    refused("stale", adapter.check_guard, target, original)
+    adapter.check_guard(target, adapter.guard(adapter.capture(target)))
 
 
 def matching_checks():
@@ -161,6 +314,19 @@ def packed_parity():
         assert any(isinstance(w, bytes) and len(w) > 4 for _, w, _ in packed)
         assert any(isinstance(w, float) for _, w, _ in packed)
         assert any(w is None for _, w, _ in packed)
+        # A partial group may have different run boundaries in the inverse.
+        # Compare every prefix, including prefixes inside a run, on both
+        # the dense and sparse selection paths.
+        inverse = plan.packed(not undo)
+        expected = expand(inverse)
+        journal = baton._Journal(plan)
+        restored = {}
+        for group, _, raw in packed:
+            for vertex in memoryview(raw).cast("i"):
+                journal.record(group, array("i", [vertex]).tobytes())
+                restored[group, vertex] = expected[group, vertex]
+                for count in (len(mesh.data.vertices), 100_000):
+                    assert expand(journal.inverse(inverse, count)) == restored
     initial = baton.capture(mesh)
     plan.check_progress(initial, False, [])
     refused("shape", plan.check_progress, initial, False, [(0, b"abc")])
@@ -176,6 +342,35 @@ def packed_parity():
     plan.check_progress(baton.capture(mesh), False, journal)
     inverse = [(g, raw) for g, _, raw in plan.packed(True)]
     plan.check_progress(initial, True, inverse)
+
+    # Mix complete and partial IDs across the write block boundary.
+    n = baton._WRITE_BLOCK_SIZE + 3
+    ids = np.arange(n, dtype=np.intc)
+    values = np.linspace(0, 1, n, dtype=np.float32)
+    values[0] = -0.0
+    runs = [(0, values.tobytes(), ids.tobytes()), (1, None, ids.tobytes())]
+    for stage in range(3):
+        journal = baton._Journal(plan)
+        journal.record(0, ids[:1].tobytes())
+        journal.interrupt(0, stage, memoryview(ids[-3:]), 2)
+        selected = [0, n-3, n-2] if stage == 0 else [0, n-3, n-2, n-1]
+        for count in (n, 100_000):
+            filtered = list(journal.inverse(runs, count))
+            assert all(group == 0 for group, _, _ in filtered)
+            assert b"".join(v for _, v, _ in filtered) == values[selected].tobytes()
+            assert b"".join(raw for _, _, raw in filtered) == ids[selected].tobytes()
+
+    # Late interruption in a group with many short runs can reuse that
+    # verified group, never the following untouched group.
+    runs = [(0, i / 1024, ids[2*i:2*i+2].tobytes()) for i in range(1024)]
+    runs.append((1, None, ids[:1].tobytes()))
+    journal = baton._Journal(plan)
+    journal.record(0, ids[:1024].tobytes())
+    assert list(journal.inverse(runs, n)) == runs[:512]
+    journal.record(0, ids[1024:1536].tobytes())
+    assert list(journal.inverse(runs, n)) == runs[:-1]
+    journal.record(1, ids[:1].tobytes())
+    assert journal.inverse(runs, n) is runs
 
 
 def stale():
@@ -284,7 +479,25 @@ def empty_columns():
         keyed = probe.adapter.capture(bare)
     assert keyed["offsets"].tolist() == [0, 0]
     assert not len(keyed["members"]) and not len(keyed["weights"])
+    if hasattr(native, "_capture_deform"):
+        assert native._capture_deform(bare.data, 0) is None
     assert probe.adapter.guard(keyed)._check_live(bare.data) == "rna"
+    # An allocated layer can have zero memberships after the last removal.
+    group = mesh.vertex_groups["tip"]
+    group.add([0], 0., "REPLACE")
+    group.remove([0])
+    handlers = bpy.app.handlers.depsgraph_update_post
+    handlers.append(observe)
+    try:
+        empty = probe.adapter.capture(mesh)
+        assert empty["offsets"].tolist() == [0, 0]
+        probe.adapter.guard(empty).check(baton.capture(mesh, low_memory=True))
+    finally:
+        handlers.remove(observe)
+
+
+def observe(*args):
+    pass
 
 
 def background_weights():
@@ -361,13 +574,11 @@ def background_weights():
             adapter.apply(mesh, plan)
             adapter.revert(mesh, plan)
             for handlers in (bpy.app.handlers.depsgraph_update_pre, bpy.app.handlers.depsgraph_update_post):
-                def observer(*args):
-                    pass
-                handlers.append(observer)
+                handlers.append(observe)
                 try:
                     adapter.capture(mesh)
                 finally:
-                    handlers.remove(observer)
+                    handlers.remove(observe)
         assert scene_state() == initial
         empty = linked(bpy.data.meshes.new("Palette only"))
         empty.data.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
@@ -438,18 +649,104 @@ def transaction_rows():
         rows[-1].groups.pop()
 
 
+def callback_capture(mesh, reference, qualified):
+    """Ordinary capture with a host observer. Compare against Python RNA."""
+    from types import SimpleNamespace
+
+    adapter = baton.Adapter(native)
+    capture = adapter._capture_deform
+    expected = adapter.guard(reference)
+    original = weights(mesh)
+    for handlers in (bpy.app.handlers.depsgraph_update_pre, bpy.app.handlers.depsgraph_update_post):
+        handlers.append(observe)
+        try:
+            with patch.object(baton, "_copy_weights", side_effect=AssertionError):
+                if qualified:
+                    with (patch.object(baton.bmesh, "new", side_effect=AssertionError),
+                          patch.object(baton, "_columns", side_effect=AssertionError)):
+                        data = adapter.capture(mesh, selection=True)
+                else:
+                    data = adapter.capture(mesh, selection=True)
+                expected.check(data)
+                for key in ("offsets", "members", "weights"):
+                    a, b = memoryview(data[key]), memoryview(reference[key])
+                    assert a.c_contiguous and not a.readonly
+                    assert a.shape == b.shape and a.format == b.format and a.tobytes() == b.tobytes()
+                # Older wheels and unavailable layouts still capture the same rows.
+                for unavailable in (None, lambda *_: None):
+                    with patch.object(adapter, "_capture_deform", unavailable):
+                        expected.check(adapter.capture(mesh))
+                # A failed read must never turn into a successful BMesh retry.
+                with patch.object(adapter, "_capture_deform", side_effect=ValueError("capture", "short read")):
+                    refused("capture", adapter.capture, mesh)
+                with patch.object(adapter, "_capture_deform", return_value=bytearray(4)):
+                    refused("capture", adapter.capture, mesh)
+                plan = native.prepare(data)[0]
+                data["weights"][0] = 0.875
+                assert weights(mesh) == original
+                with patch.object(adapter, "_capture_deform", side_effect=AssertionError):
+                    adapter.capture(mesh, evaluated=True)
+                    with patch.object(baton.threading.main_thread(), baton._BUSY, True, create=True):
+                        expected.check(adapter.capture(mesh))
+                    adapter.preflight(mesh, plan)
+                    adapter.apply(mesh, plan)
+                    adapter.revert(mesh, plan)
+                expected.check(adapter.capture(mesh))
+        finally:
+            handlers.remove(observe)
+    assert weights(mesh) == original
+    if not qualified:
+        return
+    groups = len(mesh.vertex_groups)
+    with patch.object(baton.threading, "current_thread", return_value=object()):
+        refused("thread", capture, mesh.data, groups)
+    evaluated = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    assert evaluated.is_runtime_data and capture(evaluated, groups) is None
+    refused("membership", capture, mesh.data, 0)
+    # Simulate a change between sizing and filling, before reacquiring
+    # any Blender storage. Never expose a truncated or overfull result.
+    class Changed:
+        types = bpy.types
+
+        def __init__(self, change):
+            self.change = change
+            self.first = True
+
+        @property
+        def app(self):
+            if self.first:
+                self.first = False
+                return bpy.app
+            return self.change() or bpy.app
+
+    group = mesh.vertex_groups["mask"]
+    for change in (SimpleNamespace, lambda: group.add([0], 0., "REPLACE"), lambda: group.remove([0])):
+        with patch.dict(sys.modules, bpy=Changed(change)):
+            refused("capture", capture, mesh.data, groups)
+    expected.check(adapter.capture(mesh))
+
+
+def qualified_host():
+    known = (bpy.app.version, bpy.app.build_hash, bpy.app.build_date, bpy.app.build_time) in {
+        ((4, 5, 9), b"8bf95cbd38d1", b"2026-04-21", b"01:33:45"),
+        ((5, 1, 2), b"ec6e62d40fa9", b"2026-05-19", b"01:37:34"),
+    }
+    return known and bpy.app.build_type == b"Release" and sys.platform == "win32"
+
+
 def native_transaction_rows():
     from types import SimpleNamespace
 
-    # Cross the native 64 KiB block boundary with both empty and wide rows.
+    # Cross both the row batching and capture count boundaries.
     mesh = fixture(rig, 1026)
     last = len(mesh.data.vertices) - 1
-    boundary = 4096
+    boundaries = (256, 4096)
+    probes = [v for boundary in boundaries for v in (boundary - 1, boundary)] + [last]
     for group in mesh.vertex_groups:
         group.remove([0])
     for i in range(16):
         extra = mesh.vertex_groups.new(name=f"layer{i}")
-        extra.add([boundary - 1, boundary, last], i / 16, "REPLACE")
+        extra.add(probes, i / 16, "REPLACE")
         extra.lock_weight = True
     adapter = baton.Adapter(native, low_memory=True)
     data = adapter.capture(mesh)
@@ -459,11 +756,8 @@ def native_transaction_rows():
     # Independent reference reads use the original per-element RNA packer.
     reference = baton.capture(mesh, low_memory=True)
     guard.check(reference)
-    known = (bpy.app.version, bpy.app.build_hash, bpy.app.build_date, bpy.app.build_time) in {
-        ((4, 5, 9), b"8bf95cbd38d1", b"2026-04-21", b"01:33:45"),
-        ((5, 1, 2), b"ec6e62d40fa9", b"2026-05-19", b"01:37:34"),
-    }
-    qualified = known and bpy.app.build_type == b"Release" and sys.platform == "win32"
+    qualified = qualified_host()
+    callback_capture(mesh, reference, qualified)
     reader = "native" if qualified else "rna"
     assert adapter._reader is baton._Reader.LIVE
     assert guard._check_live(mesh.data) == reader
@@ -478,19 +772,35 @@ def native_transaction_rows():
         bpy.data.meshes.remove(duplicate)
     evaluated = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
     refused("capture", guard._check_live, evaluated.data)
+    if qualified:
+        # A runtime result can carry a UID without setting is_evaluated.
+        # Even with matching identity it must never need an address.
+        runtime = SimpleNamespace(is_evaluated=False, is_editmode=False, is_runtime_data=True,
+                                  session_uid=mesh.data.session_uid, vertices=mesh.data.vertices)
+        module = SimpleNamespace(app=bpy.app, types=SimpleNamespace(Mesh=type(runtime)))
+        with patch.dict(sys.modules, bpy=module):
+            assert guard._check_live(runtime) == "rna"
+            extra.remove([last])
+            refused("stale", guard._check_live, runtime)
+            extra.add([last], 15 / 16, "REPLACE")
     # Unknown, incomplete and differently typed host metadata must still
     # check every row through RNA. No Mesh type or address is available here.
     props = {k: getattr(bpy.app, k) for k in ("version", "build_type", "build_date", "build_time", "build_hash")}
     for fields in ({"version": (5, 2, 0)}, dict(props, build_hash="unknown"),
                    dict(props, build_type=b"Debug"), dict(props, build_time=b"00:00:00")):
         with patch.dict(sys.modules, bpy=SimpleNamespace(app=SimpleNamespace(**fields))):
+            if hasattr(native, "_capture_deform"):
+                assert native._capture_deform(mesh.data, len(mesh.vertex_groups)) is None
             assert guard._check_live(mesh.data) == "rna"
             extra.remove([last])
             refused("stale", guard._check_live, mesh.data)
             extra.add([last], 15 / 16, "REPLACE")
     with (patch.object(baton.bmesh, "new", side_effect=AssertionError),
           patch.object(baton, "_columns", side_effect=AssertionError)):
-        for i in (boundary - 1, boundary, last):
+        for i in probes:
+            # A single f32 step must fail even when every row count matches.
+            extra.add([i], 15 / 16 - 2**-24, "REPLACE")
+            refused("stale", guard._check_live, mesh.data)
             extra.remove([i])
             refused("stale", guard._check_live, mesh.data)
             extra.add([i], 15 / 16, "REPLACE")
@@ -508,6 +818,75 @@ def native_transaction_rows():
         adapter.revert(mesh, plan)
         assert guard._check_live(mesh.data) == reader
     assert weights(mesh) == original
+
+
+def portable_transaction_rows():
+    """Force the real RNA collections through both sides of the short row limit."""
+    from types import SimpleNamespace
+
+    mesh = fixture(rig, 3)
+    widths = [0, 1, 7, 8, 9, 17]
+    for group in mesh.vertex_groups:
+        group.remove(list(range(len(widths))))
+    masks = [mesh.vertex_groups.new(name=f"mask{i}") for i in range(max(widths))]
+    for i, mask in enumerate(masks):
+        mask.add([v for v, width in enumerate(widths) if i < width], i / 32, "REPLACE")
+    adapter = probe.adapter
+    data = baton.capture(mesh, low_memory=True)
+    guard = adapter.guard(data)
+    plan = native.prepare(data)[0]
+    module = SimpleNamespace(app=SimpleNamespace(), types=bpy.types)
+    with (patch.dict(sys.modules, bpy=module),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError),
+          patch.object(baton, "_columns", side_effect=AssertionError)):
+        assert type(mesh.data.vertices) is bpy.types.bpy_prop_collection
+        assert guard._check_live(mesh.data) == "rna"
+        adapter.check_guard(mesh, guard)
+        adapter.preflight(mesh, plan)
+        # A clipped read must never accept the original prefix, even if
+        # every excess weight lies beyond the expected seven entries.
+        for mask in masks[7:]:
+            mask.add([2], 0., "REPLACE")
+            refused("stale", adapter.check_guard, mesh, guard)
+        refused("stale", adapter.preflight, mesh, plan)
+        for mask in masks[7:]:
+            mask.remove([2])
+        masks[0].remove([2])
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[0].add([2], 0., "REPLACE")
+        adapter.check_guard(mesh, guard)
+        masks[0].remove([1])
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[0].add([1], 0., "REPLACE")
+        masks[0].add([0], 0., "REPLACE")
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[0].remove([0])
+        masks[6].add([2], float(np.nextafter(np.float32(6 / 32), np.float32(1))), "REPLACE")
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[6].add([2], 6 / 32, "REPLACE")
+        adapter.check_guard(mesh, guard)
+
+    # The plan legitimately grows seven entries to eight. Limiting the
+    # result read to eight could hide a ninth entry and authorize Revert.
+    mesh.vertex_groups.remove(mesh.vertex_groups["tip"])
+    for group in list(mesh.vertex_groups)[-7:]:
+        group.add([0], 0.5, "REPLACE")
+    original = weights(mesh)
+    growth = native.append(adapter.capture(mesh), [(2, "tip")], True)
+    with (patch.dict(sys.modules, bpy=module),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError)):
+        adapter.apply(mesh, growth)
+        assert len(mesh.data.vertices[0].groups) == 8
+        adapter.revert(mesh, growth)
+        assert weights(mesh) == original
+        adapter.apply(mesh, growth)
+        mesh.vertex_groups["mask"].add([0], 0., "REPLACE")
+        # Check the row directly too, before a graph update can expire
+        # the separate receipt for the added group.
+        refused("stale", growth._check_live, mesh.data, len(mesh.vertex_groups), True, None)
+        with patch.object(baton, "_write", side_effect=AssertionError):
+            refused("stale", adapter.revert, mesh, growth)
+        assert len(mesh.data.vertices[0].groups) == 9
 
 
 def wide_transaction_rows():
@@ -654,6 +1033,8 @@ def capture_parity():
 
 
 def triangle_capture():
+    from types import SimpleNamespace
+
     # Corner IDs differ from vertex IDs. Include opposite winding, a loose
     # vertex and a nonzero shape key so evaluated positions differ from base.
     data = bpy.data.meshes.new("Triangles")
@@ -679,7 +1060,22 @@ def triangle_capture():
         native.inspect(state)
     plan = prepare(mesh)
     guard = probe.adapter.guard(probe.adapter.capture(mesh))
+    probe.adapter.check_guard(mesh, guard)
+    rotated = probe.adapter.capture(mesh)
+    rotated["triangles"][-1] = np.roll(rotated["triangles"][-1], 1)
+    refused("stale", probe.adapter.check_guard, mesh, probe.adapter.guard(rotated))
+    with patch.dict(sys.modules, bpy=SimpleNamespace(app=SimpleNamespace(), types=bpy.types)):
+        with patch.object(baton, "_triangles", side_effect=AssertionError):
+            probe.adapter.check_guard(mesh, guard)
+            probe.adapter.preflight(mesh, plan)
+            state = baton.capture(mesh, _refresh=False, _geometry_only=True)
+            assert not probe.adapter.guard(rotated)._matches_live_structure(state)
+            state["triangles"] = rotated["triangles"]
+            assert not guard._matches_live_structure(state)
+        refused("stale", guard.check, rotated)
+        refused("stale", probe.adapter.check_guard, mesh, probe.adapter.guard(rotated))
     data.flip_normals()
+    refused("stale", probe.adapter.preflight, mesh, plan)
     changed = probe.adapter.capture(mesh)
     refused("stale", guard.check, changed)
     refused("stale", plan.check, changed, False)
@@ -773,7 +1169,7 @@ def measure():
         done = time.perf_counter()
         if i:
             samples.append((captured - start, conversion, transfer, done - ready))
-    payload = sum(memoryview(v).nbytes for v in data.values() if isinstance(v, (np.ndarray, array)))
+    payload = sum(memoryview(v).nbytes for v in data.values() if isinstance(v, (np.ndarray, array, memoryview)))
     tracemalloc.start()
     try:
         captured = probe.adapter.capture(mesh)
@@ -782,13 +1178,14 @@ def measure():
         tracemalloc.stop()
     assert len(captured["positions"]) == 10000
     assert weights(mesh)[:4] == before
-    print("10k vertices, numeric bytes per capture", payload, "traced peak", peak,
-          "median ms (capture, conversion, transfer, checked apply)",
-          [round(statistics.median(col)*1000, 3) for col in zip(*samples)])
+    stages = ("capture", "conversion", "transfer", "apply")
+    emit("small_mesh", vertices=len(captured["positions"]), numeric_bytes=payload, traced_peak_bytes=peak,
+         median_ms={k: round(statistics.median(v)*1000, 3) for k, v in zip(stages, zip(*samples), strict=True)})
 
 
 malformed()
 matching_checks()
+short_columns()
 packed_parity()
 stale()
 rest_edit()
@@ -796,6 +1193,8 @@ empty_columns()
 background_weights()
 transaction_rows()
 native_transaction_rows()
+live_structure()
+portable_transaction_rows()
 wide_transaction_rows()
 column_checks()
 capture_parity()
@@ -803,11 +1202,14 @@ triangle_capture()
 evaluated()
 recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
-transactions = runpy.run_path(str(Path(__file__).with_name("transactions.py")))
+transactions = load("transactions.py")
+transactions["diagnostics"](probe.adapter, fixture, rig, weights)
 transactions["reader_failures"](probe.adapter, fixture, rig, weights)
+transactions["recovery_storage"](probe.adapter, fixture, rig, weights)
 other = transactions["foreign"](home)
 for low in (False, True):
     adapter = baton.Adapter(native, low_memory=low)
+    transactions["staging"](adapter, fixture, rig, weights, other)
     transactions["structure"](adapter, fixture, rig, weights, refused)
     transactions["batch"](adapter, fixture, rig, weights, other)
     transactions["grouped_batch"](adapter, fixture, rig, weights)
@@ -816,10 +1218,9 @@ for low in (False, True):
 # The structural tests installed Baton's receipt observer. Finish that
 # session so the following probes start with a clean background context.
 baton.clear_receipts()
-scripts = Path(__file__).parent
-large = runpy.run_path(str(scripts / "large.py"))
+large = load("large.py")
 if "--memory" in sys.argv:
-    memory = runpy.run_path(str(scripts / "memory.py"))
+    memory = load("memory.py")
     if sys.argv[-1].startswith("sparse-"):
         memory["sparse"](rig, large, sys.argv[-1])
     elif sys.argv[-1].startswith("batch-"):
@@ -832,5 +1233,5 @@ else:
     measure()
 if "--profile" in sys.argv:
     large["profile"](rig)
-print("Baton live checks passed")
+emit("probe_passed", mode="background")
 (home / "passed").touch()

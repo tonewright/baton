@@ -1,5 +1,5 @@
 //! A consumer-owned test operation. Swap the first two deform bones' memberships.
-use baton::python::{CheckedEdit, copy, diagnostic};
+use baton::python::{CheckedEdit, ReadGuard, copy, diagnostic};
 use baton::{Change, Edit, Error, Result, Snapshot};
 use pyo3::prelude::*;
 use std::time::Instant;
@@ -63,6 +63,13 @@ fn prepare(data: &Bound<'_, PyAny>) -> PyResult<(CheckedEdit, f64, f64)> {
 }
 
 #[pyfunction]
+fn inspect_guard(py: Python<'_>, guard: &ReadGuard) -> PyResult<[f64; 3]> {
+    let donor = guard.snapshot();
+    py.detach(move || Ok(donor.world_positions()?[0]))
+        .map_err(diagnostic)
+}
+
+#[pyfunction]
 fn inspect(data: &Bound<'_, PyAny>) -> PyResult<([f64; 3], Vec<[u32; 3]>)> {
     let s = copy(data)?;
     data.py()
@@ -102,5 +109,6 @@ fn tonewright_probe_v1(m: &Bound<'_, PyModule>) -> PyResult<()> {
     baton::python::register(m)?;
     m.add_function(wrap_pyfunction!(append, m)?)?;
     m.add_function(wrap_pyfunction!(prepare, m)?)?;
+    m.add_function(wrap_pyfunction!(inspect_guard, m)?)?;
     m.add_function(wrap_pyfunction!(inspect, m)?)
 }

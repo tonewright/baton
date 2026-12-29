@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.3.0 — 2026-12-29
+
+- [Stage multiple edits](docs/TRANSACTIONS.md#stage-several-edits-from-one-source)
+  with one reviewed donor. Use `Adapter.check_guard`, guarded `preflight`,
+  `preflight_many` and Rust `ReadGuard::snapshot`. Apply and Revert still
+  check live inputs at each write boundary.
+- On [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader),
+  capture sparse weights directly with graph handlers active, compare
+  geometry in blocks and read bone matrices in bulk.
+- Reduce [RNA verification](docs/CONTRACT.md#transaction-reads) work for
+  short original rows and triangular meshes. Incomplete columns and
+  inconsistent attribute lengths stop the check.
+- Use less memory for [interrupted writes](docs/TRANSACTIONS.md#failure-and-recovery).
+  Verify the full journal before restoring touched destinations.
+- Read [structured diagnostics](docs/INTEGRATION.md#handle-failures) in
+  Rust and Python. Exceptions keep their original causes. Probe metrics
+  now use JSON events. Update tools that parse display text.
+- [Upgrade](docs/TRANSACTIONS.md#compatibility) the wheel and adapter
+  together and restart Blender. Exchange 1, capability versions, Rust
+  1.95 and the CPython 3.11 ABI floor are unchanged.
+
 ## 0.2.3 — 2026-12-29
 
 - Accelerated [large mesh captures](docs/MEMORY.md#sparse-weight-extraction)

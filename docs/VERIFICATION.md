@@ -51,7 +51,13 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   must prevent all writes. A replacement object must receive no inverse.
   If a selection change interrupts Revert after group removal, recovery
   restores the groups and weights and leaves the selection alone. An
-  independent lock change blocks that restoration.
+  independent lock change blocks that restoration. A one-step f32 change
+  in an unwritten group blocks the inverse. Throwing and silent inverse
+  failures must both report an unknown target. The packed tests compare
+  partial inverse selections with individual changes in both directions.
+  An injected selection allocation failure exercises full-group replay,
+  checks the restored weights and verifies that unstarted targets release
+  packed batches before rollback. The plans must still pass preflight.
 - **Transaction reads.** With temporary BMesh creation and full weight
   column construction disabled, both adapter configurations must still
   check guards, reject changed masks and missing
@@ -59,6 +65,8 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   The probe also tests out-of-order vertices, duplicate and invalid groups,
   nonfinite weights and a missing deform layer. Wide rows exercise
   buffer reuse, width changes, short reads and interrupted writes.
+  Short bulk columns must fail capture, including a partial selection
+  read before the first write.
 - **Native deform reads.** On qualified builds the probe requires native
   guard and edit checks to succeed against an independently captured
   RNA reference. It changes entries around a block boundary and at the
@@ -66,7 +74,18 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   both directions. Unknown, incomplete and differently typed build metadata
   must still pass matching rows through RNA and reject changed ones.
   The probe rejects another mesh with identical contents, evaluated meshes,
-  excess group counts and off-thread reads.
+  excess group counts, inconsistent geometry attribute lengths and
+  off-thread reads. A simulated runtime mesh must use RNA and still
+  detect a changed weight without access to a native address.
+- **Portable live checks.** With native qualification disabled, the probe
+  checks real RNA rows of widths 0, 1, 7, 8, 9 and 17. It tests growth
+  past the slice limit, missing and reordered explicit zeros, and a
+  one-ULP weight change. An edit adding an eighth entry must detect
+  an unexpected ninth before Revert. Triangle-only checks must reject reordered
+  loop triples while avoiding temporary tessellation data.
+- **Diagnostics.** A write and its inverse raise exceptions that cannot
+  be formatted. The probe checks the cause, recovery fields, tuple
+  compatibility and restoration of the other target.
 - **Reader failures.** The probe injects failures at preflight, readback,
   journal validation and final verification. It checks the number of write
   calls, the actual weights, the primary diagnostic, the recovery diagnostic

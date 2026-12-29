@@ -125,6 +125,61 @@ fn any_interrupted_batch_prefix_can_be_reversed() {
 }
 
 #[test]
+fn scattered_journal_checks_empty_intervals_and_unwritten_vertices() {
+    let mut before = vec![row(0); 4097];
+    let mut written = Vec::new();
+    let mut changes = Vec::new();
+    for vertex in (8..200).chain(4000..4096) {
+        for group in [0, 3] {
+            changes.push(Change {
+                vertex,
+                group,
+                value: Some(0.0),
+            });
+            written.push((group, vertex as i32));
+        }
+    }
+    let edit = Edit::new(snapshot(&before), changes).unwrap();
+    written.reverse();
+    written.truncate(450);
+    for &(group, vertex) in &written {
+        before[vertex as usize][group] = Some(0.);
+    }
+    let current = snapshot(&before);
+    edit.check_progress(&current, false, &written).unwrap();
+    for bad in [
+        written[0],
+        (0, i32::MIN),
+        (0, 7),
+        (0, 201),
+        (0, 4096),
+        (0, i32::MAX),
+        (2, 4095),
+        (usize::MAX, 4095),
+    ] {
+        written.push(bad);
+        assert_eq!(
+            edit.check_progress(&current, false, &written)
+                .unwrap_err()
+                .0,
+            "progress"
+        );
+        written.pop();
+    }
+    // Neither an unwritten plan entry nor an unplanned row can drift.
+    for vertex in [8, 4096] {
+        before[vertex][0] = Some(0.);
+        assert_eq!(
+            edit.check_progress(&snapshot(&before), false, &written)
+                .unwrap_err()
+                .0,
+            "stale"
+        );
+        before[vertex][0] = None;
+    }
+}
+
+#[test]
 fn append_only_plans_check_both_palettes_and_preserve_zero() {
     let mut before = snapshot(&[row(0)]);
     before.groups.pop();

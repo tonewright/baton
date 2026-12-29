@@ -18,7 +18,9 @@ def initialize(*, background):
         assert Path(module.__file__).resolve().is_relative_to(home), module.__file__
     for kind in ("CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
         assert Path(bpy.utils.user_resource(kind)).resolve().is_relative_to(home)
-    print("Probe", bpy.app.version_string, sys.version.split()[0], np.__version__)
+    build = getattr(bpy.app, "build_hash", None)
+    emit("probe_started", blender=bpy.app.version_string, build=build.decode("ascii", "replace") if isinstance(build, bytes) else None,
+         python=sys.version.split()[0], numpy=np.__version__, background=background)
     probe.register()
     return home
 

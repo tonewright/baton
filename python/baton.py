@@ -3,7 +3,10 @@
 # Adapted in December 2026 from stringwright's blender/skins.py for deform-layer and corner reads.
 """Embed beside the consumer's __init__.py. All RNA access is synchronous."""
 from array import array
+from bisect import bisect_left
 from enum import Enum
+from itertools import chain, islice
+from operator import itemgetter
 from typing import NamedTuple
 import threading
 import weakref
@@ -20,29 +23,87 @@ COORDINATED_EDITS = 1
 VERTEX_SELECTION = 1
 
 
+class Diagnostic(NamedTuple):
+    """One machine-readable code and a display message."""
+    code: str
+    detail: str
+
+    def __str__(self):
+        return f"[{self.code}] {self.detail}"
+
+
+class BatonError(ValueError):
+    """Adapter failure with the same two arguments as the native bridge."""
+
+    def __init__(self, code, detail):
+        self.diagnostic = Diagnostic(code, detail)
+        super().__init__(code, detail)
+
+    def __str__(self):
+        return str(self.diagnostic)
+
+
+def diagnostic(exc):
+    """Read adapter or wheel diagnostics without calling exception formatters."""
+    # Recovery can itself fail. Never invoke arbitrary __str__ or __repr__
+    # while restoring the remaining targets, even for an exception argument.
+    args = BaseException.args.__get__(exc)
+    if type(args) is not tuple:
+        return Diagnostic("transaction", "invalid exception arguments")
+    if issubclass(type(exc), ValueError) and len(args) == 2:
+        code, detail = args
+        if (type(code) is str and code != "ok" and code.isascii() and code.isidentifier()
+                and type(detail) is str and detail.strip()):
+            return Diagnostic(code, " ".join(detail.splitlines()))
+    if issubclass(type(exc), MemoryError):
+        return Diagnostic("memory", "insufficient memory")
+    if len(args) == 1 and type(args[0]) is str and args[0].strip():
+        return Diagnostic("transaction", " ".join(args[0].splitlines()))
+    return Diagnostic("transaction", "unexpected transaction failure")
+
+
 def _main():
     if threading.current_thread() is not threading.main_thread():
-        raise ValueError("thread", "run the Blender adapter on the main thread")
+        raise BatonError("thread", "run the Blender adapter on the main thread")
 
 
 def _matrix(value):
     return tuple(map(tuple, value))
 
 
+def _read_into(rows, field, data):
+    if not data.size:
+        return
+    # RNA returns no element count. All-one bytes encode an invalid index,
+    # a NaN, or a noncanonical bool. A short read must never reuse old data.
+    raw = data.view(np.uint8)
+    raw.fill(0xff)
+    rows.foreach_get(field, data)
+    if data.dtype == np.bool_:
+        invalid = raw.max() > 1
+    elif data.dtype == np.float32:
+        invalid = np.isnan(data.min())
+    else:
+        invalid = data.min() < 0
+    if invalid:
+        raise BatonError("capture", f"incomplete or invalid RNA column {field}")
+
+
 def _read(rows, field, width=1, dtype=np.intc):
     # Blender expects C int on Windows, where int32 can export C long.
     data = np.empty(len(rows) * width, dtype=dtype)
-    if data.size:
-        rows.foreach_get(field, data)
+    _read_into(rows, field, data)
     return data if width == 1 else data.reshape(-1, width)
 
 
 def _attribute(mesh, name, domain, kind, rows, field, width, dtype=np.intc):
     # The built-in attribute storage supports a direct bulk copy on both hosts.
     attr = mesh.attributes.get(name)
-    if (attr is not None and attr.domain == domain and attr.data_type == kind
-            and len(attr.data) == len(rows)):
-        return _read(attr.data, "vector" if kind == "FLOAT_VECTOR" else "value", width, dtype)
+    if attr is not None and attr.domain == domain and attr.data_type == kind:
+        data = attr.data
+        if len(data) != len(rows):
+            raise BatonError("capture", f"inconsistent attribute length for {name}")
+        return _read(data, "vector" if kind == "FLOAT_VECTOR" else "value", width, dtype)
     return _read(rows, field, width, dtype)
 
 
@@ -71,7 +132,7 @@ def _python_columns(vertices, layer, offsets, members, weights):
     member, weight, end = members.append, weights.append, offsets.append
     for index, vertex in enumerate(vertices):
         if vertex.index != index:
-            raise ValueError("identity", f"unexpected deform vertex at {index}")
+            raise BatonError("identity", f"unexpected deform vertex at {index}")
         if layer is None:
             row = [(g.group, g.weight) for g in vertex.groups]
         else:
@@ -97,6 +158,11 @@ def _idle_ui(context):
                     for window in manager.windows))
 
 
+def _has_graph_handlers():
+    handlers = bpy.app.handlers
+    return bool(handlers.depsgraph_update_pre or handlers.depsgraph_update_post)
+
+
 def _can_copy_weights(ob):
     # Never introduce an operator or a graph update into a transaction
     # or a capture with graph callbacks.
@@ -104,8 +170,7 @@ def _can_copy_weights(ob):
             and len(ob.vertex_groups) > 0 and ob.is_editable and ob.data.is_editable
             and not ob.override_library and not ob.data.override_library
             and not hasattr(threading.main_thread(), _BUSY)
-            and not bpy.app.handlers.depsgraph_update_pre
-            and not bpy.app.handlers.depsgraph_update_post
+            and not _has_graph_handlers()
             and bpy.context.mode == "OBJECT"
             and (bpy.app.background or _idle_ui(bpy.context)))
 
@@ -153,10 +218,27 @@ def _copy_to_target(ob, target):
     return [g.name for g in target.vertex_groups] == [g.name for g in ob.vertex_groups]
 
 
-def _memberships(mesh, low_memory, pack, *, original=None):
+def _deform_views(data, vertices):
+    # One end per vertex after the initial zero, then one ID and one
+    # float32 per membership. Slicing these views never copies payloads.
+    words = memoryview(data).cast("i")
+    end = vertices + 1
+    if words.readonly or len(words) < end or words[0] != 0 or words[vertices] * 2 != len(words) - end:
+        raise BatonError("capture", "inconsistent deform columns")
+    split = end + words[vertices]
+    return words[:end], words[end:split], memoryview(data).cast("f")[split:]
+
+
+def _memberships(mesh, low_memory, pack, *, original=None, capture_deform=None):
     # Includes public captures requested by callbacks during a transaction.
     if low_memory or hasattr(threading.main_thread(), _BUSY):
         return _columns(mesh.vertices, pack=pack)
+    if original is not None and capture_deform is not None and _has_graph_handlers():
+        # A graph callback rules out the copy operator. On qualified builds
+        # read directly into owned offsets, group IDs and float32 values.
+        data = capture_deform(mesh, len(original.vertex_groups))
+        if data is not None:
+            return _deform_views(data, len(mesh.vertices))
     # BMDeformVert.items reads each variable-length row in C. Never write the
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
@@ -169,7 +251,7 @@ def _memberships(mesh, low_memory, pack, *, original=None):
                 bm.verts.layers.int.new()
             bm.from_mesh(mesh, face_normals=False, vertex_normals=False, use_shape_key=False)
         if len(bm.verts) != len(mesh.vertices):
-            raise ValueError("identity", "deform layer vertex count changed while reading mesh")
+            raise BatonError("identity", "deform layer vertex count changed while reading mesh")
         layer = bm.verts.layers.deform.active
         if copied and layer is None:
             # Never infer an empty source from a missing temporary layer.
@@ -184,39 +266,49 @@ def _memberships(mesh, low_memory, pack, *, original=None):
 
 def _original(ob, kind, *, check_layer=True):
     if ob is None or ob.type != kind or ob.data is None:
-        raise ValueError("identity", f"choose a {kind} object with data")
+        raise BatonError("identity", f"choose a {kind} object with data")
     if ob.is_evaluated or ob.data.is_evaluated or ob.original != ob or ob.data.original != ob.data:
-        raise ValueError("evaluated", "pass the original object, use evaluated=True for inspection")
+        raise BatonError("evaluated", "pass the original object and use evaluated=True for inspection")
     if ob.mode != "OBJECT" or ob.data.is_editmode:
-        raise ValueError("mode", f"return {ob.name} to Object Mode")
+        raise BatonError("mode", f"return {ob.name!r} to Object Mode")
     if check_layer and bpy.context.view_layer.objects.get(ob.name) != ob:
-        raise ValueError("identity", f"include {ob.name} in the active view layer")
+        raise BatonError("identity", f"include {ob.name!r} in the active view layer")
 
 
 class _CheckData(dict):
     """Provide one geometry column at a time to the synchronous Rust check."""
 
-    def __init__(self, mesh, faces, **fields):
+    def __init__(self, mesh, rig_bones, **fields):
         super().__init__(fields)
         self.mesh = mesh
-        self.faces = faces
+        self.rig_bones = rig_bones
 
     def __missing__(self, key):
         mesh = self.mesh
+        if key == "bone_rest":
+            return _read(self.rig_bones, "matrix_local", 16, np.float32)
+        if key == "bones":
+            return [(name, parent, deform, _matrix(bone.matrix_local), length)
+                    for (name, parent, deform, length), bone in
+                    zip(self["bone_headers"], self.rig_bones, strict=True)]
         if key == "positions":
             return _attribute(mesh, "position", "POINT", "FLOAT_VECTOR", mesh.vertices, "co", 3, np.float32)
         if key == "edges":
             return _attribute(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2)
         if key == "face_offsets":
-            return self.faces
+            faces = np.empty(len(mesh.polygons) + 1, dtype=np.intc)
+            _read_into(mesh.polygons, "loop_start", faces[:-1])
+            faces[-1] = len(mesh.loops)
+            self[key] = faces
+            return faces
         if key == "corners":
             return _attribute(mesh, ".corner_vert", "CORNER", "INT", mesh.loops, "vertex_index", 1)
         if key == "triangles":
-            return _triangles(mesh, self.faces)
+            return _triangles(mesh, self["face_offsets"])
         raise KeyError(key)
 
 
-def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only):
+def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only, capture_deform):
     # Never carry a caller's evaluated RNA handle across a depsgraph update.
     if refresh:
         _original(ob, "MESH", check_layer=False)
@@ -224,13 +316,13 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only):
     _original(ob, "MESH")
     if writing and (ob.data.users != 1 or not ob.is_editable or not ob.data.is_editable
                     or ob.override_library or ob.data.override_library):
-        raise ValueError("readonly", "choose a single-user editable local mesh")
+        raise BatonError("readonly", "choose a single-user editable local mesh")
     mods = [m for m in ob.modifiers if m.type == "ARMATURE"]
     if len(mods) != 1:
-        raise ValueError("armature", "use exactly one Armature modifier")
+        raise BatonError("armature", "use exactly one Armature modifier")
     mod = mods[0]
     if not mod.use_vertex_groups or mod.use_bone_envelopes or mod.vertex_group or not mod.show_viewport:
-        raise ValueError("binding", "enable vertex groups and viewport, disable envelopes and modifier mask")
+        raise BatonError("binding", "enable vertex groups and viewport. Disable envelopes and the modifier mask")
     rig = mod.object
     _original(rig, "ARMATURE")
     source = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()) if evaluated else ob
@@ -238,51 +330,56 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only):
     # Finish any graph refresh before collecting metadata and geometry.
     original = ob if refresh and not evaluated and not writing else None
     if not geometry_only:
-        offsets, members, weights = _memberships(mesh, low_memory, pack, original=original)
+        offsets, members, weights = _memberships(mesh, low_memory, pack, original=original,
+                                                capture_deform=capture_deform)
     binding = repr((mod.persistent_uid, mod.use_deform_preserve_volume, mod.use_multi_modifier))
     scene = bpy.context.scene
     ids = tuple(x.session_uid for x in (scene, ob, ob.data, rig, rig.data))
     scale = scene.unit_settings.scale_length if scene.unit_settings.system != "NONE" else 1.0
 
     bones, palette = [], {}
-    for bone in rig.data.bones:
-        if bone.name in palette:
-            raise ValueError("ambiguous", f"duplicate bone {bone.name!r}")
+    rig_bones = rig.data.bones
+    for bone in rig_bones:
+        name, ancestor = bone.name, bone.parent
+        if name in palette:
+            raise BatonError("ambiguous", f"duplicate bone {name!r}")
         parent = None
-        if bone.parent:
-            parent = palette.get(bone.parent.name)
+        if ancestor:
+            parent = palette.get(ancestor.name)
             if parent is None:
-                raise ValueError("parent", f"missing earlier parent for {bone.name}")
-        palette[bone.name] = len(bones)
-        bones.append((bone.name, parent, bone.use_deform, _matrix(bone.matrix_local), bone.length))
+                raise BatonError("parent", f"missing earlier parent for {name!r}")
+        palette[name] = len(bones)
+        if geometry_only:
+            bones.append((name, parent, bone.use_deform, bone.length))
+        else:
+            bones.append((name, parent, bone.use_deform, _matrix(bone.matrix_local), bone.length))
 
     groups = []
     for group in source.vertex_groups:
         if group.index != len(groups):
-            raise ValueError("identity", f"unexpected group index for {group.name}")
-        groups.append((group.name, palette.get(group.name), group.lock_weight))
-    faces = np.empty(len(mesh.polygons) + 1, dtype=np.intc)
-    if len(mesh.polygons):
-        mesh.polygons.foreach_get("loop_start", faces[:-1])
-    faces[-1] = len(mesh.loops)
-    data = _CheckData(mesh, faces, contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated,
+            raise BatonError("identity", f"unexpected group index for {group.name!r}")
+        name = group.name
+        groups.append((name, palette.get(name), group.lock_weight))
+    data = _CheckData(mesh, rig_bones, contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated,
                       metres_per_unit=scale, mesh_world=_matrix(source.matrix_world),
-                      rig_world=_matrix(rig.matrix_world), bones=bones, groups=groups)
+                      rig_world=_matrix(rig.matrix_world), groups=groups)
     if geometry_only:
+        data["bone_headers"] = bones
         return data
     # Public snapshots always own every column and never reference Blender.
-    return dict(data, positions=data["positions"], edges=data["edges"], face_offsets=faces, corners=data["corners"],
+    return dict(data, bones=bones, positions=data["positions"], edges=data["edges"],
+                face_offsets=data["face_offsets"], corners=data["corners"],
                 triangles=data["triangles"], offsets=offsets, members=members, weights=weights)
 
 
 def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True, _pack=None,
-            _geometry_only=False):
+            _geometry_only=False, _capture_deform=None):
     """Read original base geometry or inspect a modifier result with no write correspondence."""
     _main()
     try:
-        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack, _geometry_only)
+        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack, _geometry_only, _capture_deform)
     except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
-        raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
+        raise BatonError("capture", "refresh the mesh and rig") from exc
 
 
 _BUSY = '_baton_active_transaction'
@@ -312,6 +409,41 @@ class _Journal:
         else:
             edit._check_partial(state, undo, *self.progress())
 
+    def inverse(self, runs, vertex_count):
+        # Called only after full journal verification. Both directions are
+        # grouped by palette index, but their weight runs need not align.
+        written, group, base, middle = self.progress()
+        prefix = 0
+        parts = []
+        start = 0
+        while start < len(written) or base or middle:
+            index = written[start][0] if start < len(written) else group
+            end = bisect_left(written, (index + 1,), start)
+            lo = bisect_left(runs, (index,))
+            hi = bisect_left(runs, (index + 1,), lo)
+            partial = ()
+            if index == group:
+                partial = base, middle
+                base = middle = b""
+            size = _run_bytes(written, start, end) + sum(map(len, partial))
+            total = _run_bytes(runs, lo, hi)
+            # Verification proved the entire group, including untouched
+            # destinations. For many short runs near completion, filtering
+            # can cost more than replaying the prepared inverse unchanged.
+            if size == total or _prefer_whole_group(hi - lo, total, size):
+                if lo == prefix:
+                    prefix = hi
+                else:
+                    parts.append(map(runs.__getitem__, range(lo, hi)))
+            elif size:
+                ids = (written[i][1] for i in range(start, end))
+                inverse = (runs[i] for i in range(lo, hi))
+                parts.append(_partial_inverse(inverse, chain(ids, partial), vertex_count, size))
+            start = end
+        if prefix == len(runs):
+            return runs
+        return chain(islice(runs, prefix), *parts)
+
     def interrupt(self, group, stage, ids, count):
         # Stages 0, 1 and 2 write the base, middle and tail in order.
         # Count only vertices whose write calls returned before the failure.
@@ -331,6 +463,85 @@ _WRITE_BLOCK_SIZE = 8192
 _MIN_BATCH_SIZE = _WRITE_BLOCK_SIZE // 2
 _MIN_VERTICES_PER_TAIL_CHANGE = 4
 _MIN_NORMAL_F32_BITS = 0x00800000
+# Avoid NumPy setup for short runs of equal weights.
+_ID_BYTES = np.dtype(np.intc).itemsize
+_SHORT_RUN_BYTES = 16 * _ID_BYTES
+_SET_BYTES_PER_ID = 64  # Approximate Python integer and hash table cost.
+# Filtering may hold the previous output while gathering the next one.
+# Keep each temporary ID or weight column within 4 KiB.
+_INVERSE_BLOCK_SIZE = 1024
+
+
+def _run_bytes(runs, start, end):
+    # Both journal and inverse tuples end with packed vertex IDs.
+    rows = islice(runs, end) if not start else map(runs.__getitem__, range(start, end))
+    return sum(map(len, map(itemgetter(-1), rows)))
+
+
+def _prefer_whole_group(run_count, total_bytes, written_bytes):
+    # Only skip filtering for large run lists with at most a quarter
+    # remaining and less than one avoidable destination per inverse run.
+    min_runs = 1024
+    remaining = total_bytes - written_bytes
+    return (run_count >= min_runs and 4 * remaining <= total_bytes
+            and remaining < run_count * _ID_BYTES)
+
+
+def _inverse_selection(chunks, vertex_count, size):
+    # One group at a time. Avoid a mesh-sized mask for a sparse prefix.
+    sparse = vertex_count > _SET_BYTES_PER_ID * (size // _ID_BYTES)
+    touched = set() if sparse else bytearray(vertex_count)
+    mask = None if sparse else np.frombuffer(touched, np.bool_)
+    for raw in chunks:
+        if sparse:
+            touched.update(memoryview(raw).cast("i"))
+        elif len(raw) <= _SHORT_RUN_BYTES:
+            for vertex in memoryview(raw).cast("i"):
+                touched[vertex] = 1
+        else:
+            vertices = np.frombuffer(raw, np.intc)
+            for start in range(0, len(vertices), _INVERSE_BLOCK_SIZE):
+                mask[vertices[start:start + _INVERSE_BLOCK_SIZE]] = True
+    contains = touched.__contains__ if sparse else touched.__getitem__
+    return contains, mask
+
+
+def _partial_inverse(runs, chunks, vertex_count, size):
+    try:
+        selection = _inverse_selection(chunks, vertex_count, size)
+    except MemoryError:
+        selection = None
+    if selection is None:
+        # Selection is optional after the full journal check. No inverse
+        # run from this group has been consumed. Never retry a write.
+        yield from runs
+        return
+    contains, mask = selection
+    for run in runs:
+        group, value, raw = run
+        if len(raw) <= _SHORT_RUN_BYTES:
+            ids = memoryview(raw).cast("i")
+            count = sum(map(contains, ids))
+            if count == len(ids):
+                yield run
+                continue
+            if not count:
+                continue
+        vertices = np.frombuffer(raw, np.intc)
+        for start in range(0, len(vertices), _INVERSE_BLOCK_SIZE):
+            block = slice(start, start + _INVERSE_BLOCK_SIZE)
+            v = vertices[block]
+            if mask is None:
+                keep = np.fromiter(map(contains, memoryview(v)), np.bool_, len(v))
+            else:
+                keep = mask[v]
+            if keep.any():
+                weights = value
+                if isinstance(value, bytes):
+                    # Preserve the exact packed words, including signed zeros.
+                    weights = np.frombuffer(value, np.uint32)[block][keep].tobytes()
+                yield group, weights, v[keep].tobytes()
+
 
 # Match Stage::weight in Rust so recovery can verify each binary prefix.
 _BASE_SCALE = 2.0**9
@@ -398,7 +609,7 @@ def _write(ob, runs, journal):
             try:
                 weights = memoryview(value).cast("f")
                 if len(weights) != len(vertices):
-                    raise ValueError("shape", "expected one packed weight per vertex")
+                    raise BatonError("shape", "expected one packed weight per vertex")
                 for start in range(0, len(vertices), _WRITE_BLOCK_SIZE):
                     ids = vertices[start:start + _WRITE_BLOCK_SIZE]
                     values = weights[start:start + _WRITE_BLOCK_SIZE]
@@ -433,7 +644,7 @@ class Selection(NamedTuple):
     def check(self, ob):
         """Reject a changed selection on the original mesh."""
         if self != _selection(ob):
-            raise ValueError("stale", "vertex selection changed, repeat review")
+            raise BatonError("stale", "vertex selection changed, repeat review")
 
 
 def _selection(ob):
@@ -448,7 +659,7 @@ def _selection(ob):
 def _check_selection(ob, evidence):
     if evidence is not None:
         if type(evidence) is not Selection:
-            raise ValueError("selection", "pass the original selection evidence")
+            raise BatonError("selection", "pass the original selection evidence")
         evidence.check(ob)
 
 
@@ -478,7 +689,7 @@ class _Reader(Enum):
             # Rust owns reader selection and consumes the journal once.
             # Any exception ends this check without a second read.
             if plan._check_live(mesh, *args) not in ("native", "rna"):
-                raise ValueError("version", "unexpected live reader result")
+                raise BatonError("version", "unexpected live reader result")
             return
         if self is _Reader.RNA:
             return plan._check_rows(mesh.vertices, None, False, *args)
@@ -493,11 +704,12 @@ class Adapter:
                 or getattr(native, "GROUP_PLANS", None) != GROUP_PLANS
                 or getattr(native, "COORDINATED_EDITS", None) != COORDINATED_EDITS
                 or not isinstance(getattr(native, "CheckedEdit", None), type)):
-            raise ValueError("version", "install the matching native wheel and adapter together")
+            raise BatonError("version", "install the matching native wheel and adapter together")
         self._native = native
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
         self._pack = getattr(native, "_deform_columns", None)
+        self._capture_deform = getattr(native, "_capture_deform", None)
         self._reader = _Reader.supported(native)
 
     def _check(self, ob, plan, *, guard=False, after=False, prefix=None, journal=None):
@@ -506,30 +718,36 @@ class Adapter:
                         _pack=self._pack, _geometry_only=stream)
         ids = state["ids"]
         if stream:
-            if guard:
-                matches = plan._matches_structure(state)
-                args = ()
-            else:
+            row_args = structure_args = ()
+            if not guard:
                 # Intermediate writes always have the full palette. A group
                 # prefix has only the original weights, even during Revert.
                 appended = None if after or journal is not None else 0
                 if prefix is not None:
                     appended = prefix
-                matches = plan._matches_structure(state, appended)
-                args = (len(state["groups"]), after, journal.progress() if journal is not None else None)
+                structure_args = (appended,)
+                row_args = (len(state["groups"]), after, journal.progress() if journal is not None else None)
 
             try:
-                if matches:
+                check = plan._matches_structure
+                if self._reader is _Reader.LIVE:
+                    check = getattr(plan, "_matches_live_structure", check)
+                if check(state, *structure_args):
                     # Check the live rows on the original mesh in this graph revision.
                     del state
-                    self._reader.check(ob.data, plan, args)
+                    self._reader.check(ob.data, plan, row_args)
                     return ids
                 # Preserve the full validator's diagnostics on structural
                 # differences. A detected mismatch can never authorize a write.
                 state["offsets"], state["members"], state["weights"] = _columns(
                     ob.data.vertices, pack=self._pack)
+            except ValueError as exc:
+                # Match ReadGuard.check for source drift on the streamed path.
+                if guard and diagnostic(exc).code == "stale":
+                    raise BatonError("stale", "source changed, repeat review") from exc
+                raise
             except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
-                raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
+                raise BatonError("capture", "refresh the mesh and rig") from exc
 
         if guard:
             plan.check(state)
@@ -540,33 +758,42 @@ class Adapter:
         else:
             plan.check(state, after)
         if stream:
-            raise ValueError("stale", "snapshot changed during verification")
+            raise BatonError("stale", "snapshot changed during verification")
         return ids
 
     def capture(self, ob, *, evaluated=False, selection=False):
         """Capture an owned snapshot for inspection or planning."""
         if selection and evaluated:
-            raise ValueError("evaluated", "capture selection on the original mesh")
-        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory, _pack=self._pack)
+            raise BatonError("evaluated", "capture selection on the original mesh")
+        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory, _pack=self._pack,
+                       _capture_deform=self._capture_deform)
         if selection:
             data["selection"] = _selection(ob)
         return data
 
     def _plan(self, edit, direction):
         if type(edit) is not self._edit_type:
-            raise ValueError("edit_type", "prepare the edit with this extension's native module")
+            raise BatonError("edit_type", "prepare the edit with this extension's native module")
         if direction not in ("apply", "revert", "create_groups"):
-            raise ValueError("direction", "choose apply, revert or create_groups")
+            raise BatonError("direction", "choose apply, revert or create_groups")
         return direction == "revert"
 
-    def preflight(self, ob, edit, direction="apply", *, selection=None):
+    def preflight(self, ob, edit, direction="apply", *, selection=None, guards=()):
         """Check the exact write precondition without changing memberships."""
-        _run(self, [(ob, edit, selection)], (), direction, dry=True)
+        self.preflight_many([(ob, edit, selection)], direction, guards=guards)
+
+    def preflight_many(self, items, direction="apply", *, guards=()):
+        """Check staged targets and their sources together without reserving a write."""
+        _run(self, items, guards, direction, dry=True)
 
     def guard(self, data):
         """Freeze the exchange data used for review, before releasing the input."""
         _main()
         return self._native.read_guard(data)
+
+    def check_guard(self, ob, guard, *, selection=None):
+        """Compare a live original to a reviewed source without recapturing it."""
+        self.preflight_many((), guards=[(ob, guard, selection)])
 
     def apply(self, ob, edit):
         """Check, apply and verify a single plan on the main thread."""
@@ -593,25 +820,32 @@ class Adapter:
         return _run(self, items, guards, "create_groups")
 
 
+class RecoveryIssue(NamedTuple):
+    """A failed recovery check. Graph-wide failures have no target index."""
+    target_index: int | None
+    code: str
+    detail: str
+
+
 class BatchResult(NamedTuple):
     """Statuses in input order. Index is zero-based, cause is (code, detail)."""
     code: str
     statuses: tuple
     index: int | None = None
-    cause: tuple | None = None
+    cause: Diagnostic | None = None
     guard_index: int | None = None
-    recovery: tuple = ()
+    recovery: tuple[RecoveryIssue, ...] = ()
 
 
-class BatchError(ValueError):
+class BatchError(BatonError):
     """Compatible with ValueError(code, detail), with a structured result."""
     def __init__(self, result):
         self.result = result
         detail = result.cause[1]
         if result.code == "rollback_failed":
-            detail = f"inspect targets before continuing ({detail}, {result.recovery})"
+            detail = f"inspect affected targets before continuing ({detail})"
         elif result.code == "rolled_back":
-            detail = f"original state restored after {detail}"
+            detail = f"original state restored ({detail})"
         elif result.code == "creation_failed":
             detail = f"inspect group additions before continuing ({detail})"
         super().__init__(result.code, detail)
@@ -634,8 +868,8 @@ def _require_ownership():
     # A callback can remove and recreate the identical group at the same
     # address inside a single update. Blender emits no second notification.
     if _foreign_handlers():
-        raise ValueError("ownership", "cannot prove group ownership across dependency-graph callbacks, "
-                         "create approved groups separately and repeat review")
+        raise BatonError("ownership", "graph callbacks prevent ownership checks. "
+                                      "Create approved groups separately and repeat review")
 
 
 def _invalidate(scene, depsgraph):
@@ -683,11 +917,16 @@ class _Step:
         batches = getattr(edit, "packed", edit.batches)
         if self.create_only:
             if not self.names or batches(False):
-                raise ValueError("group_plan", "approve only missing groups with no weight changes")
+                raise BatonError("group_plan", "approve only missing groups with no weight changes")
         elif not dry:
             self.forward, self.inverse = batches(self.undo), batches(not self.undo)
         self.written = _Journal(edit)
         self.phase = "groups" if self.names and not self.undo else "weights"
+
+    def release_batches(self):
+        # A retained BatchError traceback can keep all the steps alive.
+        # The immutable edit remains usable without the two packed copies.
+        self.forward = self.inverse = self.written = None
 
     def check(self, **kwargs):
         return self.adapter._check(self.ob, self.edit, **kwargs)
@@ -702,7 +941,7 @@ class _Step:
             self.base = len(self.addresses) - self.count
             self.active = self.ob.vertex_groups.active_index if self.base else -1
             if self.active >= self.base:
-                raise ValueError("stale", "select an original group before reverting additions")
+                raise BatonError("stale", "select an original group before reverting additions")
             self.ownership(self.undo)
 
     def ownership(self, after):
@@ -711,12 +950,12 @@ class _Step:
         if not self.create_only:
             _require_ownership()
         if _pointers(self.ob) != self.addresses:
-            raise ValueError("stale", "group identity changed")
+            raise BatonError("stale", "group identity changed")
         if after and not self.create_only and (_invalidate not in bpy.app.handlers.depsgraph_update_post
                       or _receipts.get(self.edit) != (self.ids, self.addresses)):
-            raise ValueError("stale", "group ownership expired, inspect the target")
+            raise BatonError("stale", "group ownership expired, inspect the target")
         if self.base and self.ob.vertex_groups.active_index != self.active:
-            raise ValueError("stale", "active group changed")
+            raise BatonError("stale", "active group changed")
 
     def remember(self, after):
         if not self.names or self.create_only:
@@ -731,7 +970,7 @@ class _Step:
 
     def resize(self, after):
         if self.create_only and not after:
-            raise ValueError("ownership", "permanent additions cannot be removed by this action")
+            raise BatonError("ownership", "permanent additions cannot be removed by this action")
         groups = self.ob.vertex_groups
         goal = len(self.names) if after else 0
         while self.count != goal:
@@ -742,11 +981,11 @@ class _Step:
                 self.addresses += (group.as_pointer(),)
                 self.count += 1
                 if group.index != self.base + self.count - 1 or group.name != name:
-                    raise ValueError("stale", "Blender changed the planned group name or index")
+                    raise BatonError("stale", "Blender changed the planned group name or index")
             else:
                 last = groups[self.base + self.count - 1]
                 if last.name != self.names[self.count - 1]:
-                    raise ValueError("stale", "appended group changed before removal")
+                    raise BatonError("stale", "appended group changed before removal")
                 groups.remove(last)
                 self.addresses = self.addresses[:-1]
                 self.count -= 1
@@ -798,16 +1037,13 @@ class _Step:
             if self.names and not self.undo and self.count:
                 self.resize(False)
             return
-        _write(self.ob, self.inverse, None)
+        inverse = self.inverse
+        if not completed and self.phase == "weights":
+            inverse = self.written.inverse(inverse, len(self.ob.data.vertices))
+        _write(self.ob, inverse, None)
         if self.names and not self.undo:
             self.check(prefix=self.count)
             self.resize(False)
-
-
-def _diagnostic(exc):
-    if isinstance(exc, ValueError) and len(exc.args) == 2:
-        return exc.args
-    return "transaction", f"{type(exc).__name__}: {exc}"
 
 
 def _recover(steps, statuses, started, completed):
@@ -817,9 +1053,9 @@ def _recover(steps, statuses, started, completed):
         # Recovery lost proof of the group identities. An old receipt cannot
         # authorize a later removal, even if Blender reuses the addresses.
         steps[i].remember(False)
-        code, detail = _diagnostic(exc)
+        code, detail = diagnostic(exc)
         statuses[i] = "conflicted" if not uncertain and code == "stale" else "unknown"
-        errors.append((i, code, detail))
+        errors.append(RecoveryIssue(i, code, detail))
 
     for i in reversed(range(started)):
         step = steps[i]
@@ -849,7 +1085,7 @@ def _inspect_additions(steps, statuses, started):
         bpy.context.view_layer.update()
     except BaseException as exc:
         statuses[:started] = ["unknown"] * started
-        return ((None, *_diagnostic(exc)),)
+        return (RecoveryIssue(None, *diagnostic(exc)),)
     for i in range(started):
         step = steps[i]
         try:
@@ -857,7 +1093,7 @@ def _inspect_additions(steps, statuses, started):
             statuses[i] = "created"
         except BaseException as exc:
             statuses[i] = "unknown"
-            errors.append((i, *_diagnostic(exc)))
+            errors.append(RecoveryIssue(i, *diagnostic(exc)))
     return tuple(errors)
 
 
@@ -865,9 +1101,9 @@ def _unique(seen, ob):
     try:
         ids = ob.session_uid, ob.data.session_uid
     except (ReferenceError, AttributeError) as exc:
-        raise ValueError("capture", "refresh the mesh and rig") from exc
+        raise BatonError("capture", "refresh the mesh and rig") from exc
     if seen.intersection(ids):
-        raise ValueError("alias", "object or mesh repeats in batch inputs")
+        raise BatonError("alias", "object or mesh repeats in batch inputs")
     seen.update(ids)
 
 
@@ -876,7 +1112,7 @@ def _run(adapter, items, guards, direction, dry=False):
     # Share the main-thread exclusion across independently vendored adapters.
     thread = threading.main_thread()
     if hasattr(thread, _BUSY):
-        raise ValueError("nested", "finish the current edit first")
+        raise BatonError("nested", "finish the current edit first")
     setattr(thread, _BUSY, True)
     try:
         return _transaction(adapter, tuple(items), tuple(guards), direction, dry)
@@ -890,7 +1126,7 @@ def _item(ob, value, selection=None):
     try:
         _original(ob, "MESH", check_layer=False)
     except (ReferenceError, AttributeError) as exc:
-        raise ValueError("capture", "refresh the mesh and rig") from exc
+        raise BatonError("capture", "refresh the mesh and rig") from exc
     return ob, value, selection
 
 
@@ -909,8 +1145,10 @@ def _transaction(adapter, items, guards, direction, dry):
         guard_index = None
 
     try:
-        if not items:
-            raise ValueError("empty", "choose at least one target")
+        if not items and not (dry and guards):
+            raise BatonError("empty", "choose at least one target")
+        if not items and direction != "apply":
+            raise BatonError("direction", "a source-only check has no edit direction")
         for index, item in enumerate(items):
             ob, edit, selection = _item(*item)
             steps.append(_Step(adapter, ob, edit, direction, selection, dry))
@@ -918,7 +1156,7 @@ def _transaction(adapter, items, guards, direction, dry):
         for guard_index, item in enumerate(guards):
             ob, guard, selection = _item(*item)
             if type(guard) is not adapter._native.ReadGuard:
-                raise ValueError("guard_type", "use this module's immutable read guard")
+                raise BatonError("guard_type", "use this module's immutable read guard")
             dependencies.append((ob, guard, selection))
         guard_index = None
         # Flush graph callbacks once per boundary. No further graph update
@@ -937,6 +1175,8 @@ def _transaction(adapter, items, guards, direction, dry):
             steps[index].begin()
         index = None
         sources()
+        if not steps:
+            return  # Source-only preflight. Never enter the write path.
         index = 0
         steps[0].begin()
         if dry:
@@ -970,11 +1210,19 @@ def _transaction(adapter, items, guards, direction, dry):
                 step.verify(not step.undo, reviewed=True)
         return BatchResult("ok", tuple(statuses))
     except BaseException as exc:
-        cause = _diagnostic(exc)
+        # Only started targets can need their prepared inverse. Relieve
+        # memory pressure before allocating recovery scratch.
+        for i in range(started, len(steps)):
+            steps[i].release_batches()
         if started and direction == "create_groups":
             errors = _inspect_additions(steps, statuses, started)
-            code = "creation_failed"
+            outcome = "creation_failed"
         else:
             errors = _recover(steps, statuses, started, completed)
-            code = ("rollback_failed" if errors else "rolled_back") if started else cause[0]
+            outcome = "rollback_failed" if errors else "rolled_back"
+        cause = diagnostic(exc)
+        code = outcome if started else cause.code
         raise BatchError(BatchResult(code, tuple(statuses), index, cause, guard_index, errors)) from exc
+    finally:
+        for i in range(started):
+            steps[i].release_batches()

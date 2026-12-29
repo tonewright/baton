@@ -22,23 +22,27 @@ and the default capture dictionary are unchanged. Existing `Edit::new`,
 | Owned read guards and coordinated edits | `baton.COORDINATED_EDITS` and `native.COORDINATED_EDITS` |
 | Optional original vertex selection | `baton.VERTEX_SELECTION` |
 
-To upgrade to 0.2.3, include the `deform` crate in your source checkout,
-rebuild the wheel, replace the adapter and restart Blender. Use
-`adapter.capture(mesh)` for native packing. The module-level
-`baton.capture(mesh)` still uses Python.
+For 0.3.0, include the `deform` crate, rebuild your wheel, replace
+`baton.py` and restart Blender. Use `adapter.capture(mesh)` for native
+packing. The module-level `baton.capture(mesh)` uses Python.
 
-The matching pair streams transaction checks through the
+| Combination | Behavior |
+| --- | --- |
+| Matching 0.3.0 pair | Guarded staging, live geometry and weight checks, direct capture with handlers on qualified hosts |
+| 0.3.0 adapter with 0.2.3 wheel | Guarded staging with portable geometry and the older weight reader |
+| 0.2.3 adapter with 0.3.0 wheel | Earlier staging API, portable geometry and earlier capture paths |
+| 0.3.0 adapter with 0.2.2 wheel | Owned weight columns during checks |
+| 0.3.0 adapter with 0.2.0 wheel | Python reads and per-vertex replacements for distinct weights |
+
+Only a matching pair includes all fixes. Live checks use the
 [native reader or RNA](INTEGRATION.md#native-deform-reader) regardless of
-the initial capture setting. With a 0.2.2 wheel, the 0.2.3 adapter falls
-back to owned weight columns during checks. A 0.2.2 adapter retains its
-previous transaction reader even with the new wheel. A v0.2.0 wheel
-uses the Python reader and per-vertex replacements for distinct weights.
-The adapter rejects older wheels missing `GROUP_PLANS` or `COORDINATED_EDITS`
-with `version`. Check your own module's API separately.
+the initial capture setting. The adapter rejects wheels missing
+`GROUP_PLANS` or `COORDINATED_EDITS` with `version`. Check your product API
+separately.
 
 Call `baton.clear_receipts()` in your extension's `unregister()` to remove
-the handler that tracks group ownership. Discard edits and guards on file
-load, undo, redo or module reload.
+the ownership handler. Discard edits and guards on file load, undo, redo
+or module reload.
 
 ## Edit one mesh
 
@@ -51,6 +55,43 @@ and return `None` on success. Revert requires the exact expected result of
 Apply. The native `check_target` method ignores weights and cannot authorize
 Revert. Use the batch methods even for one mesh if a write depends on
 selection or source guards.
+
+## Stage several edits from one source
+
+Capture the donor once and keep its guard with the review. Pass that guard
+to the [native planner](INTEGRATION.md#share-a-reviewed-donor) so it can
+share the reviewed snapshot. Release the capture dictionary as soon as the
+planner and guard have everything they need.
+
+```python
+data = adapter.capture(source, selection=True)
+guard, evidence = adapter.guard(data), data["selection"]
+del data
+guards = [(source, guard, evidence)]
+
+# Before reusing a donor in a later preview
+adapter.check_guard(source, guard, selection=evidence)
+
+# When staging one target
+adapter.preflight(target, edit, selection=target_selection, guards=guards)
+
+# When checking a whole set of plans in one action
+adapter.preflight_many(items, guards=guards)
+```
+
+Choose the check for the current action. Each call flushes the dependency
+graph and checks the live originals. A grouped preflight checks each
+distinct guard once in that graph revision. Supply each dependency once.
+For a source-only check of multiple donors, use
+`adapter.preflight_many([], guards=guards)` with the default direction.
+Do not combine separate user actions or cache a successful check. Pass the
+same guards to Apply and Revert, which repeat their own checks. On source
+drift discard the dependent previews. A source-only failure has no target
+statuses and identifies the failing guard with `guard_index`.
+
+These methods require the new adapter. The version 1 coordinated edits
+flag alone does not imply support. Older wheels can check via full weight
+columns. Native sharing requires rebuilding the consumer against the new crate.
 
 ## Edit several meshes
 
@@ -174,15 +215,17 @@ each result and the final batch.
 
 On success the batch returns `BatchResult` with code `ok`. A transaction
 failure raises `BatchError`, a `ValueError(code, detail)` with `.result`.
-Off-thread calls (`thread`) and nested writes (`nested`) raise plain
-`ValueError` before the batch starts.
+Off-thread calls (`thread`) and nested writes (`nested`) raise
+`BatonError` before the batch starts. Both exception types remain
+compatible with `except ValueError`.
 
 - `index` identifies the current target. `guard_index` identifies a failing
-  source. Both are zero-based. A source failure before a particular write
-  can set both. Initial and final source checks have no target index.
-- `cause` holds the original code and detail. Each entry in `recovery` is
-  `(target_index, code, detail)`. A graph refresh failure during inspection
-  of group creation has no target index (`None`).
+  source. Both are zero-based. Both can be set before an individual write.
+  Initial and final source checks have no target index.
+- `cause` is a [Diagnostic](INTEGRATION.md#handle-failures) with `code`
+  and `detail`. Each `RecoveryIssue` in `recovery` has `target_index`,
+  `code` and `detail`. A graph refresh failure during group inspection
+  has no target index (`None`). Both records still unpack as tuples.
 
 | Per-target status | Meaning |
 | --- | --- |
@@ -198,8 +241,24 @@ compares its state with the original snapshot and the journal of completed
 writes. For a [partially written block](CONTRACT.md#writing-distinct-values),
 Rust computes the expected intermediate weights from the reviewed plan.
 If a Blender call stopped partway through and the journal cannot
-explain the result, Baton leaves that target alone. It then works backwards
-through completed targets, checking each before restoring it.
+explain the result, Baton leaves that target alone. A change to an
+unwritten destination or an unrelated membership also blocks recovery.
+
+After a match, Baton skips untouched groups and normally selects the
+journaled destinations from the prepared inverse. A vertex at either
+intermediate prefix also needs its entry value restored. Forward and
+inverse runs may have different weight boundaries, so selection uses
+group and vertex IDs. When most of a group with many short runs was
+written, Baton can replay that group's full inverse. It can also do this
+if allocating the optional selection fails before the first inverse run
+for that group. The same comparison has proved the untouched entries
+already have their entry values. Recovery writes only direct replacements
+and removals. Baton never retries a failed write or starts another
+recovery after a failed inverse.
+Completed targets still receive their full inverses in reverse target order.
+Group resizing and ownership checks are unchanged. Baton verifies the
+entire restored state after the graph update and rechecks earlier
+restorations after recovering the remaining targets.
 
 - `rolled_back` means Baton verified the entry state of every started target.
 - `rollback_failed` means at least one target could not be restored or

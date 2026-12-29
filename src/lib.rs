@@ -27,9 +27,20 @@ pub struct Error(
     /// Context for the failed check.
     pub String,
 );
+impl Error {
+    /// Stable identifier for callers that handle specific failures.
+    pub fn code(&self) -> &'static str {
+        self.0
+    }
+
+    /// Human-readable context for this failure.
+    pub fn detail(&self) -> &str {
+        &self.1
+    }
+}
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{} ({})", self.1, self.0)
+        write!(f, "[{}] {}", self.code(), self.detail())
     }
 }
 impl std::error::Error for Error {}

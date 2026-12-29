@@ -11,6 +11,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rows::{check_live, check_rows};
+use std::sync::Arc;
 
 /// Convert an exchange error to Python's `ValueError(code, detail)`.
 pub fn diagnostic(Error(code, detail): Error) -> PyErr {
@@ -81,13 +82,25 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("GROUP_PLANS", 1)?;
     module.add("COORDINATED_EDITS", 1)?;
     module.add_function(wrap_pyfunction!(rows::_deform_columns, module)?)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    module.add_function(wrap_pyfunction!(rows::_capture_deform, module)?)?;
     module.add_class::<ReadGuard>()?;
     module.add_function(wrap_pyfunction!(read_guard, module)?)?;
     module.add_class::<CheckedEdit>()
 }
 
+/// A validated, owned source revision shared by checks and consumer plans.
+/// A guard describes the reviewed input, never a promise about the live scene.
 #[pyclass(frozen)]
-struct ReadGuard(Snapshot);
+pub struct ReadGuard(Arc<Snapshot>);
+
+impl ReadGuard {
+    /// Share the immutable original without copying its geometry or weights.
+    /// Recheck the guard in Blender at each staging and transaction boundary.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.0)
+    }
+}
 
 #[pyfunction]
 fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
@@ -98,7 +111,7 @@ fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
             "guard the original source".into(),
         )));
     }
-    Ok(ReadGuard(s))
+    Ok(ReadGuard(Arc::new(s)))
 }
 
 #[pymethods]
@@ -114,6 +127,10 @@ impl ReadGuard {
 
     fn _matches_structure(&self, data: &Bound<'_, PyAny>) -> PyResult<bool> {
         matches_structure(data, &self.0, &self.0.groups)
+    }
+
+    fn _matches_live_structure(&self, data: &Bound<'_, PyAny>) -> PyResult<bool> {
+        buffers::matches_live_structure(data, &self.0, &self.0.groups)
     }
 
     fn _check_rows(
@@ -212,6 +229,18 @@ impl CheckedEdit {
             return Ok(false);
         };
         matches_structure(data, self.0.snapshot(), groups)
+    }
+
+    fn _matches_live_structure(
+        &self,
+        data: &Bound<'_, PyAny>,
+        appended: Option<usize>,
+    ) -> PyResult<bool> {
+        let appended = appended.unwrap_or(self.0.additions().len());
+        let Ok(groups) = self.0.groups_at(appended) else {
+            return Ok(false);
+        };
+        buffers::matches_live_structure(data, self.0.snapshot(), groups)
     }
 
     fn _check_live(

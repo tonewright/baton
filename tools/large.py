@@ -87,7 +87,7 @@ def batch_storage(plan):
         _, peak = tracemalloc.get_traced_memory()
     finally:
         tracemalloc.stop()
-    print("Forward / inverse runs", len(forward), len(inverse), "traced peak bytes", peak)
+    emit("packed_runs", forward=len(forward), inverse=len(inverse), traced_peak_bytes=peak)
 
     # Count Blender calls and trace temporary writer storage separately from
     # the packed payloads. No scene changes or RNA allocations in this sample.
@@ -109,7 +109,7 @@ def batch_storage(plan):
         tracemalloc.stop()
     scalar_calls = sum(len(memoryview(raw).cast("i")) if isinstance(w, bytes) else 1
                        for _, w, raw in forward)
-    print("Writer calls scalar / default", scalar_calls, counter.calls, "traced peak bytes", temporary)
+    emit("writer_calls", scalar=scalar_calls, default=counter.calls, traced_peak_bytes=temporary)
 
 
 def partial_write(mesh, original, adapter=probe.adapter):
@@ -130,10 +130,16 @@ def partial_write(mesh, original, adapter=probe.adapter):
 
     write = baton._write
     calls = []
+    written = {}
 
     def interrupt(target, runs, journal):
         calls.append(1)
         if len(calls) == 2:
+            runs = list(runs)
+            restored = {}
+            for group, _, raw in runs:
+                restored.setdefault(group, []).extend(memoryview(raw).cast("i"))
+            assert {g: sorted(ids) for g, ids in restored.items()} == written
             return write(target, runs, journal)
         for group, values, ids in runs:
             if isinstance(values, bytes):
@@ -141,6 +147,7 @@ def partial_write(mesh, original, adapter=probe.adapter):
                 cut = (len(vertices) // 2) * vertices.itemsize
                 assert 0 < cut < len(ids) == len(values)
                 write(target, [(group, values[:cut], ids[:cut])], journal)
+                written[group] = sorted(vertices[:len(vertices)//2])
                 first = vertices[0]
                 assert target.vertex_groups[group].weight(first) != original[first, group]
                 raise RuntimeError("interrupted inside packed replacements")
@@ -250,7 +257,7 @@ def transaction_profile(mesh, edit, original):
     if edit._check_live(mesh.data, len(mesh.vertex_groups), False, None) == "native":
         readers.append(baton._Reader.LIVE)
 
-    def measure(name, run):
+    def measure(name, run, *, after=False, journal=None):
         samples = {reader: [] for reader in readers}
         for i in range(7):
             for reader in (readers if i % 2 else reversed(readers)):
@@ -260,8 +267,19 @@ def transaction_profile(mesh, edit, original):
                 if i:
                     samples[reader].append((perf_counter() - start) * 1000)
         adapter._reader = readers[-1]
-        print("Transaction", name, " / ".join(r.value for r in readers), "median ms",
-              *(round(median(s), 2) for s in samples.values()), flush=True)
+        emit("transaction", stage=name, median_ms={r.value: round(median(s), 2) for r, s in samples.items()})
+        if baton._Reader.LIVE in readers:
+            # Isolate the weight comparison in the very same revision, including
+            # construction of the expected-row cursor for interrupted writes.
+            times = []
+            for i in range(7):
+                start = perf_counter()
+                progress = journal.progress() if journal is not None else None
+                reader = edit._check_live(mesh.data, len(mesh.vertex_groups), after, progress)
+                assert reader == "native"
+                if i:
+                    times.append((perf_counter() - start) * 1000)
+            emit("native_weights", stage=name, median_ms=round(median(times), 2))
 
     measure("preflight", lambda: adapter.preflight(mesh, edit))
     for reader in readers:
@@ -272,9 +290,9 @@ def transaction_profile(mesh, edit, original):
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        print("Transaction preflight", reader.value, "traced peak bytes", peak, flush=True)
+        emit("preflight", reader=reader.value, traced_peak_bytes=peak)
     adapter.apply(mesh, edit)
-    measure("edited", lambda: adapter.preflight(mesh, edit, "revert"))
+    measure("edited", lambda: adapter.preflight(mesh, edit, "revert"), after=True)
     adapter.revert(mesh, edit)
     write, restore = baton._write, baton._Step.restore
 
@@ -286,8 +304,13 @@ def transaction_profile(mesh, edit, original):
 
     def recovery(step, completed):
         assert not completed and step.written.has_writes()
-        measure("journal", lambda: step.check(after=step.undo, journal=step.written))
+        measure("journal", lambda: step.check(after=step.undo, journal=step.written),
+                after=step.undo, journal=step.written)
+        planned = sum(len(raw) for _, _, raw in step.inverse) // np.dtype(np.intc).itemsize
+        written = sum(len(raw) for _, raw in step.written.progress()[0]) // np.dtype(np.intc).itemsize
+        start = perf_counter()
         restore(step, completed)
+        emit("restore", elapsed_ms=round((perf_counter()-start)*1000, 2), written=written, planned=planned)
 
     with (patch.object(baton, "_write", interrupt), patch.object(baton._Step, "restore", recovery)):
         try:
@@ -326,8 +349,7 @@ def authoring(rig):
             run()
             samples.append(perf_counter() - start)
         timings[name] = round(median(samples) * 1000, 3)
-    print("Triangle mesh", len(original), "vertices, numeric bytes", payload,
-          "median ms", timings, flush=True)
+    emit("triangle_mesh", vertices=len(original), numeric_bytes=payload, median_ms=timings)
     transaction_profile(mesh, edit, original)
     remove_grid(mesh)
 
@@ -355,9 +377,8 @@ def profile(rig):
         verify(restored, original)
         distinct = sum(np.unique(col[col >= 0]).size for col in original[:, [0, 2]].T)
         for name, runs in samples.items():
-            print("Profile", name, len(original), "vertices", len(data["weights"]), "memberships",
-                  distinct, "distinct group/value pairs, median ms",
-                  {k: round(median(s[k] for s in runs)*1000, 3) for k in runs[0]}, flush=True)
+            emit("mesh_profile", case=name, vertices=len(original), memberships=len(data["weights"]),
+                 distinct_pairs=distinct, median_ms={k: round(median(s[k] for s in runs)*1000, 3) for k in runs[0]})
         batch_storage(native.prepare(restored)[0])
         if levels > len(original):
             partial_write(mesh, original)

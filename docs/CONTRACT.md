@@ -61,12 +61,19 @@ No weight pruning, normalization, storage limit or game rule is implied.
 
 ### Capture and copy
 
-`adapter.capture(mesh)` returns Python-owned columns and metadata. The
-default reader uses a temporary BMesh for memberships only. It checks the
-vertex count and indices and frees the BMesh before returning. To avoid a
-BMesh during initial capture as well, use `baton.Adapter(native, low_memory=True)`.
-Both capture readers sort memberships by group and read
-topology from the requested mesh.
+`adapter.capture(mesh)` returns Python-owned columns and metadata. With a
+dependency graph handler installed, the default adapter can read original
+mesh weights directly on [qualified builds](INTEGRATION.md#native-deform-reader).
+The three sparse columns are then writable, non-overlapping memoryviews
+of one Python bytearray. Retaining one view keeps the whole allocation
+alive. Consume the buffer formats above without assuming a concrete
+container type or resizable storage.
+
+The default fallback uses a temporary BMesh for memberships only. It
+checks vertex count and indices and frees the BMesh before returning.
+Use `baton.Adapter(native, low_memory=True)` to request direct RNA on
+every build. All readers sort memberships by group and read topology
+from the requested mesh.
 
 For [eligible UI and background captures](MEMORY.md#sparse-weight-extraction)
 Baton populates the BMesh from a temporary mesh containing only vertices
@@ -81,9 +88,10 @@ coordinates. When every face spans exactly three corners, triangle rows are
 consecutive triples of corner IDs in face order. All other meshes use
 Blender's loop triangles. Both paths return writable, owned columns.
 
-With the matching wheel, the adapter packs sparse rows in Rust on Blender's
-main thread. It sorts one vertex at a time and appends native-endian blocks
-to Python arrays. Temporary output buffers hold up to 64 KiB per column.
+For BMesh and RNA capture with the matching wheel, the adapter packs
+sparse rows in Rust on Blender's main thread. It sorts one vertex at a
+time and appends native-endian blocks to Python arrays. Temporary output
+buffers hold up to 64 KiB per column.
 The module-level `baton.capture` and adapters with a v0.2.0 wheel use the
 Python implementation. Both produce the same writable columns.
 
@@ -106,9 +114,10 @@ full owned copies.
 ### Transaction reads
 
 With the matching native module, the adapter [checks the live mesh](PERFORMANCE.md#transaction-weight-checks)
-at each transaction boundary. It reads the metadata and face offsets,
-compares the other geometry columns one at a time and releases the geometry
-before reading weights. It checks every vertex in index order against the
+at each transaction boundary. It checks the current identities, binding,
+units, transforms, rest bones, palette and geometry. No successful check
+or Blender address carries over to another target or graph revision.
+It releases the geometry before reading weights. It checks every vertex in index order against the
 original, the planned result or the state allowed by the write journal.
 This includes unchanged, locked and unmapped groups. Each sorted row must
 end at exactly the expected membership boundary. An explicit zero remains
@@ -121,15 +130,53 @@ materialize the full snapshot to diagnose invalid input and cannot become
 a successful check.
 Older native modules retain the full capture path with direct row reads.
 
+On [qualified originals](INTEGRATION.md#live-geometry) the wheel compares
+positions, ordered edges, face starts, the final loop count and corner
+vertex IDs against the plan in blocks of at most 64 KiB. If every live
+face span matches a triangle, the expected loop triples must be exactly
+the consecutive corner IDs in winding order. Otherwise the reader also
+compares every loop triple from Blender's tessellation. Bone rest matrices
+come from a fresh bulk RNA read. The bridge transposes the storage order
+and widens f32 components to f64 for the same comparisons as the public
+snapshot. Names, parents, lengths, deform flags, group order, bone mapping
+and locks are read on every check. There are no tolerance or hash tests.
+
+The portable path compares one RNA geometry column at a time and reads
+individual bone matrices. It checks corners before retaining face offsets.
+When every live face span matches and has three corners, it compares
+the expected loop triples directly with consecutive corner IDs, avoiding
+a temporary triangle array. Explicit snapshot triples and tessellation
+for meshes containing quads or n-gons still compare in full. The portable
+geometry path is independent of weight reader selection. An inconsistent address,
+failed copy or comparison error stops verification.
+
+The adapter initializes bulk RNA buffers for geometry, rest matrices and
+selection with invalid values. It rejects negative indices, NaNs and
+noncanonical boolean bytes after the read, before using the column.
+This catches missing elements even when RNA returns without an exception.
+Reading a lazy column can itself fail. The bridge preserves that exception
+and reports a missing field only for a key lookup failure.
+
 On [two Windows x64 builds](INTEGRATION.md#native-deform-reader) the
 wheel reads the live deform layer using a [read-only bridge](../deform/src/lib.rs).
+Both native readers require an original mesh outside Edit Mode with the
+expected session UID. Runtime data and a matching UID of zero make native
+reads unavailable. A conflicting identity on a qualified build is an error.
 It checks mesh identity, vertex count, layer counts, the type map and
 the selected layer's type. The single deform layer must have an active
 offset of zero. The [Windows copy](../deform/src/memory.rs) rejects
 null, misaligned and overflowing ranges and requires an exact byte count.
-The bridge reads blocks of vertex descriptors and copies each nonempty
-row of group IDs and weights into reusable scratch. It sorts each row
-and uses the same comparison as the RNA reader. No Blender address is
+The [row reader](../deform/src/rows.rs) validates descriptors and orders
+nonempty copy requests by address within one bounded batch. It can copy
+disjoint neighbors together, including gaps of at most 16 bytes. It never
+extends a read beyond the outer row boundaries. Larger gaps and overlaps
+start new copies. The reader decodes only the exact byte range for each
+row. An incomplete copy aborts the batch before it can emit any rows.
+
+The reader visits every vertex in index order, including empty rows.
+It sorts each row by group and uses the same comparison as the RNA
+reader. This preserves the expected-row cursor for both the planned
+result and a partially completed write. No Blender address is
 cached between calls. The GIL stays held and the successful read loop
 never calls back into Python. A bad header, short copy, invalid row or
 failed comparison stops the check. A later successful read cannot clear
@@ -145,8 +192,13 @@ the original row width only to choose a read method. When both the
 original and live rows have at least eight entries,
 the adapter reads group IDs and weights into separate arrays sized to
 the current row. It resets both arrays to invalid values before each use.
-Shorter rows use element iteration. Both paths sort and check the whole
-row, including explicit zeros. No memberships are reused between checks.
+When checking the original state through Blender RNA, an expected row
+of zero to seven entries uses a fresh `groups[:8]`. An eighth entry always
+disproves a match, even if the live row is longer. This covers donor
+guards and checks of the original target. For planned results and partial
+writes, short rows still use full iteration because edits can change
+their length. Every accepted row matches in full after sorting by group,
+including explicit zeros. No memberships are reused between checks.
 
 ### Plan and apply
 

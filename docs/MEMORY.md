@@ -11,17 +11,92 @@ Use `baton.Adapter(native)` for faster initial captures. To skip the
 temporary BMesh on initial capture, use `baton.Adapter(native, low_memory=True)`.
 Both configurations [read live rows directly](PERFORMANCE.md#transaction-weight-checks)
 during preflight, guard checks, readback and recovery. The
-[native deform reader](INTEGRATION.md#native-deform-reader) copies up to
-64 KiB of vertex descriptors at once and reuses two row buffers for the
-original bytes and sorted pairs. Scratch depends on the widest row
-and the fixed block limit. It never includes a copy of the topology.
+[native deform reader](INTEGRATION.md#native-deform-reader) processes up
+to 256 vertices per batch. At full capacity the descriptors use 4 KiB
+and the copy requests and vertex ranges use 8 KiB together. The payload
+buffer grows on demand up to 16 KiB for ordinary batches, including any
+gaps. A row wider than that budget is copied on its own. Scratch therefore
+uses at most 12 KiB plus the larger of 16 KiB and the widest raw row,
+plus a reusable vector of decoded pairs and allocator overhead. Empty
+and single-membership rows need no decoded vector. Nothing is retained
+between checks.
 
 The RNA fallback keeps up to eight pairs of scratch buffers during one
 check. Each pair holds group IDs and weights for one row width, with
 one copy in Python arrays and one in Rust. Reusing the buffers never
 reuses the previous row's values.
 
+## Interrupted writes
+
+The adapter prepares both directions before writing. Its journal references
+immutable vertex bytes for finished runs and copies partial IDs on failure.
+An empty journal checks the entry state without allocating progress data.
+For a nonempty journal with `N` planned destinations, Rust holds
+`ceil(N / 4)` bytes for entry, base, middle or complete stages. A long
+journal can also build a temporary index over the sorted changes. It uses
+at most `4 × (floor(N / 16) + 1)` bytes of offsets. The index is dropped
+before the live row comparison. These figures exclude the existing packed
+runs, Python binding arguments and allocator overhead.
+
+If the index allocation fails, Rust searches the sorted changes directly.
+If the required stage allocation fails, recovery reports `memory` and
+does not authorize an inverse for that target.
+
+After verification the adapter skips untouched groups and reuses complete
+groups from the prepared inverse. A nearly complete group with many
+short runs can also reuse that inverse. Filtering a partial group needs a temporary
+selection mask of one byte per mesh vertex or a set of written IDs when
+that is estimated to be smaller. The set estimate is 64 bytes per ID and
+actual usage depends on the Python allocator. Filtering streams at most
+1,024 IDs and their corresponding values per output block. This trades
+some Python scratch space for fewer Blender calls. No selection data
+is used as evidence for subsequent verification.
+
+On failure the adapter releases packed batches and journals for unstarted
+targets before recovery and clears those references for started targets
+on exit. Keeping a `BatchError` alive can still retain the caller's plans
+and local variables from the failing call through its traceback.
+
 ## Sparse weight extraction
+
+### Captures with dependency graph handlers
+
+The default adapter checks for pre- or post-update handlers after its
+normal graph refresh. On [qualified builds](INTEGRATION.md#native-deform-reader)
+with the matching wheel it reads the original mesh directly. This path
+creates no Blender IDs, BMesh, extra graph update or undo step.
+
+The reader counts memberships in blocks of vertex descriptors, allocates
+exactly `4 × (vertices + 1) + 8 × memberships` payload bytes and reopens
+the layer. It checks identity and layout again before reading and sorting
+each row into the three [owned columns](CONTRACT.md#capture-and-copy).
+The count pass reads up to 64 KiB of descriptors at a time without
+reading any weight payload. Its scratch is released before allocating
+the output. No Blender address survives the allocation boundary.
+The fill pass uses the same bounded batches as transaction verification.
+
+An older wheel, unknown build, runtime mesh or initially missing deform
+layer keeps the usual BMesh path. An inconsistent layer, failed read,
+lost eligibility after sizing or mismatched total aborts capture.
+Evaluated inspection, explicit low-memory mode and calls during a
+transaction keep their existing readers. The standalone `baton.capture`
+function has no wheel and retains its previous behavior.
+
+The [sparse profile](INTEGRATION.md#reproduce-the-profiles) also compares
+complete captures of a 200,000-vertex grid with 24 non-Basis keys and
+a post-update handler. Disabling just the new capability exercises the
+previous full BMesh reader. One warm-up and six alternating measurements
+per reader gave these background medians on Windows x64.
+
+| Blender | Full BMesh | Direct capture |
+| --- | ---: | ---: |
+| 4.5.9 LTS | 425 ms | 180 ms |
+| 5.1.2 | 278 ms | 146 ms |
+
+These are whole snapshot times. The measurements below isolate the sparse
+stage with no graph handlers.
+
+### Captures without dependency graph handlers
 
 The default reader uses a smaller BMesh for fresh original captures in
 Object Mode when the mesh has at least 100,000 corners, a

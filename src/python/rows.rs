@@ -57,6 +57,71 @@ pub(super) fn _deform_columns(
     values.flush(weights)
 }
 
+// The three writable Exchange 1 columns share one exactly sized Python
+// allocation. No Python calls or buffer growth while visiting live rows.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[pyfunction]
+pub(super) fn _capture_deform<'py>(
+    mesh: &Bound<'py, PyAny>,
+    groups: usize,
+) -> PyResult<Option<Bound<'py, pyo3::types::PyByteArray>>> {
+    use super::WORD_BYTES;
+    use baton_deform::{Visit, membership_count, visit};
+    use pyo3::types::PyByteArray;
+
+    let py = mesh.py();
+    main_thread(py)?;
+    // A modifier result may be a runtime mesh with its own session UID
+    // and is_evaluated == false. Leave runtime data to the existing reader.
+    if mesh.getattr("is_runtime_data")?.is_truthy()? {
+        return Ok(None);
+    }
+    let vertices = mesh.getattr("vertices")?.len()?;
+    check_count(vertices)?;
+    let uid = mesh.getattr("session_uid")?.extract()?;
+    if uid == 0 {
+        return Ok(None);
+    }
+    let Some(count) = membership_count(mesh, uid, vertices, groups)? else {
+        return Ok(None);
+    };
+    // Both counts fit i32 and this reader only builds on 64-bit Windows.
+    let ends = (vertices + 1) * WORD_BYTES;
+    let size = count * WORD_BYTES;
+    let changed = || {
+        diagnostic(Error(
+            "capture",
+            "deform layer changed during capture".into(),
+        ))
+    };
+    PyByteArray::new_with(py, ends + 2 * size, |data| {
+        let (offsets, values) = data.split_at_mut(ends);
+        let (members, weights) = values.split_at_mut(size);
+        let mut used = 0;
+        // The size pass is only an allocation hint. Recheck identity and
+        // bounds, and publish nothing if the layer vanishes or changes size.
+        let result = visit(mesh, uid, vertices, groups, |i, row| {
+            if row.len() > count - used {
+                return Err(changed());
+            }
+            for &(group, weight) in row {
+                let at = used * WORD_BYTES;
+                members[at..at + WORD_BYTES].copy_from_slice(&group.to_ne_bytes());
+                weights[at..at + WORD_BYTES].copy_from_slice(&weight.to_ne_bytes());
+                used += 1;
+            }
+            let at = (i + 1) * WORD_BYTES;
+            offsets[at..at + WORD_BYTES].copy_from_slice(&(used as i32).to_ne_bytes());
+            Ok(())
+        })?;
+        if matches!(result, Visit::Unavailable) || used != count {
+            return Err(changed());
+        }
+        Ok(())
+    })
+    .map(Some)
+}
+
 // A successful return always means that every expected row was checked.
 // The reader name is for the qualification probe. Only an unavailable
 // native reader can fall through, before consuming any of the cursor.
@@ -97,7 +162,18 @@ pub(super) fn check_live(
         baton_deform::Visit::Complete => return Ok("native"),
         baton_deform::Visit::Unavailable => {}
     }
-    compare_rows(&vertices, py.None().bind(py), &mut expected, group_count)?;
+    let slice = if expected.expects_original() {
+        short_row_slice(&vertices)?
+    } else {
+        None
+    };
+    compare_rows(
+        &vertices,
+        py.None().bind(py),
+        &mut expected,
+        group_count,
+        slice,
+    )?;
     Ok("rna")
 }
 
@@ -121,7 +197,7 @@ pub(super) fn check_rows(
         }
         return Ok(());
     }
-    compare_rows(vertices, layer, &mut expected, group_count)
+    compare_rows(vertices, layer, &mut expected, group_count, None)
 }
 
 fn compare_rows(
@@ -129,14 +205,18 @@ fn compare_rows(
     layer: &Bound<'_, PyAny>,
     expected: &mut ExpectedRows<'_>,
     group_count: usize,
+    slice: Option<Bound<'_, PyAny>>,
 ) -> PyResult<()> {
-    let offsets = expected.original_offsets();
-    visit_rows(vertices, layer, expected.len(), Some(offsets), |i, row| {
+    let hints = RowHints {
+        offsets: expected.original_offsets(),
+        short_slice: slice,
+    };
+    visit_rows(vertices, layer, expected.len(), Some(hints), |i, row| {
         expected.check_row(i, group_count, row).map_err(diagnostic)
     })
 }
 
-fn main_thread(py: Python<'_>) -> PyResult<()> {
+pub(super) fn main_thread(py: Python<'_>) -> PyResult<()> {
     let threading = py.import("threading")?;
     if !threading
         .call_method0("current_thread")?
@@ -144,7 +224,7 @@ fn main_thread(py: Python<'_>) -> PyResult<()> {
     {
         return Err(diagnostic(Error(
             "thread",
-            "read memberships on Blender's main thread".into(),
+            "read mesh data on Blender's main thread".into(),
         )));
     }
     Ok(())
@@ -152,7 +232,10 @@ fn main_thread(py: Python<'_>) -> PyResult<()> {
 
 fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
     main_thread(py)?;
-    let n = vertices.len()?;
+    check_count(vertices.len()?)
+}
+
+fn check_count(n: usize) -> PyResult<usize> {
     if n >= i32::MAX as usize {
         return Err(diagnostic(Error(
             "shape",
@@ -167,6 +250,29 @@ fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
 const BULK_ROW_MIN: usize = 8;
 // Bound reuse across varying widths. A collision replaces scratch only.
 const ROW_BUFFER_SLOTS: usize = 8;
+
+struct RowHints<'a, 'py> {
+    offsets: &'a [i32],
+    short_slice: Option<Bound<'py, PyAny>>,
+}
+
+fn short_row_slice<'py>(vertices: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = vertices.py();
+    let Some(types) = py.import("bpy")?.getattr_opt("types")? else {
+        return Ok(None);
+    };
+    let Some(collection) = types.getattr_opt("bpy_prop_collection")? else {
+        return Ok(None);
+    };
+    if !vertices.get_type().is(&collection) {
+        return Ok(None);
+    }
+    // Blender accepts [:stop] but rejects an explicit step, even one.
+    Ok(Some(
+        py.get_type::<pyo3::types::PySlice>()
+            .call1((BULK_ROW_MIN,))?,
+    ))
+}
 
 struct RowBuffer<'py, T: Element> {
     args: Bound<'py, PyTuple>,
@@ -239,7 +345,7 @@ fn visit_rows(
     vertices: &Bound<'_, PyAny>,
     layer: &Bound<'_, PyAny>,
     n: usize,
-    original_offsets: Option<&[i32]>,
+    hints: Option<RowHints<'_, '_>>,
     mut visit: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
 ) -> PyResult<()> {
     use pyo3::types::{PyList, PyString};
@@ -264,9 +370,24 @@ fn visit_rows(
         scratch.clear();
         if layer.is_none() {
             let row = v.getattr(&row_attr)?;
-            // Original widths are a performance hint only. Insertions,
-            // removals and external edits can all change the live length.
-            if original_offsets.is_some_and(|o| (o[i + 1] - o[i]) as usize >= BULK_ROW_MIN)
+            let read = |pair: &Bound<'_, PyAny>| -> PyResult<(i32, f32)> {
+                Ok((
+                    pair.getattr(&group)?.extract::<i32>()?,
+                    pair.getattr(&weight)?.extract::<f32>()?,
+                ))
+            };
+            let wide = hints
+                .as_ref()
+                .is_some_and(|h| (h.offsets[i + 1] - h.offsets[i]) as usize >= BULK_ROW_MIN);
+            // Only an original row of width < BULK_ROW_MIN can use this.
+            // The slice includes at least one extra slot, so an insertion
+            // always fails the exact row comparison even if the row grew huge.
+            if !wide && let Some(slice) = hints.as_ref().and_then(|h| h.short_slice.as_ref()) {
+                let values = row.get_item(slice)?;
+                for pair in values.cast::<PyList>()?.iter() {
+                    scratch.push(read(&pair)?);
+                }
+            } else if wide
                 && let len @ BULK_ROW_MIN.. = row.len()?
                 && let Some(get) = row.getattr_opt(&foreach)?
             {
@@ -278,11 +399,7 @@ fn visit_rows(
                 buffers.read(&get, &mut scratch)?;
             } else {
                 for pair in row.try_iter()? {
-                    let pair = pair?;
-                    scratch.push((
-                        pair.getattr(&group)?.extract::<i32>()?,
-                        pair.getattr(&weight)?.extract::<f32>()?,
-                    ));
+                    scratch.push(read(&pair?)?);
                 }
             }
         } else {

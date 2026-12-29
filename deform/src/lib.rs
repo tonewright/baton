@@ -1,22 +1,27 @@
-//! Read original Blender deform rows synchronously on qualified Windows builds.
+//! Read original Blender geometry and deform rows on qualified Windows builds.
 #![cfg(all(windows, target_arch = "x86_64"))]
 #![deny(unsafe_code)]
 
+mod geometry;
+pub use geometry::{Geometry, matches_geometry};
 mod layout;
+mod rows;
 // Only the checked Windows copy needs FFI.
 #[allow(unsafe_code)]
 mod memory;
 
 use memory::Address;
-use pyo3::exceptions::{PyMemoryError, PyValueError};
+use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use rows::read_rows;
 
 #[derive(Debug, PartialEq)]
 enum ReadError {
     Address,
     Copy,
     Identity,
+    Geometry,
     Layer,
 }
 
@@ -26,6 +31,7 @@ impl From<ReadError> for PyErr {
             ReadError::Address => "invalid or misaligned Blender storage",
             ReadError::Copy => "incomplete read of Blender storage",
             ReadError::Identity => "mesh identity or vertex count changed",
+            ReadError::Geometry => "inconsistent Blender geometry storage",
             ReadError::Layer => "inconsistent Blender deform layer",
         };
         PyValueError::new_err(("capture", detail))
@@ -69,6 +75,26 @@ fn release(app: &Bound<'_, PyAny>) -> PyResult<Option<layout::Layout>> {
     ))
 }
 
+// Gate every native read, including the second pass of a capture. A
+// modifier result can report is_evaluated == false yet still be runtime data.
+fn original_layout(mesh: &Bound<'_, PyAny>, uid: u64) -> PyResult<Option<layout::Layout>> {
+    let bpy = mesh.py().import("bpy")?;
+    let Some(layout) = release(&bpy.getattr("app")?)? else {
+        return Ok(None);
+    };
+    if !mesh.get_type().is(&bpy.getattr("types")?.getattr("Mesh")?)
+        || mesh.getattr("is_evaluated")?.is_truthy()?
+        || mesh.getattr("is_editmode")?.is_truthy()?
+        || mesh.getattr("session_uid")?.extract::<u64>()? != uid
+    {
+        return Err(ReadError::Identity.into());
+    }
+    if uid == 0 || mesh.getattr("is_runtime_data")?.is_truthy()? {
+        return Ok(None);
+    }
+    Ok(Some(layout))
+}
+
 /// A failed read is always an exception. Only an unavailable reader permits RNA.
 #[must_use]
 pub enum Visit {
@@ -87,40 +113,64 @@ pub fn visit(
     groups: usize,
     check: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
 ) -> PyResult<Visit> {
-    let bpy = mesh.py().import("bpy")?;
-    let Some(layout) = release(&bpy.getattr("app")?)? else {
-        return Ok(Visit::Unavailable);
-    };
-    if !mesh.get_type().is(&bpy.getattr("types")?.getattr("Mesh")?)
-        || mesh.getattr("is_evaluated")?.is_truthy()?
-        || mesh.getattr("is_editmode")?.is_truthy()?
-        || vertices > i32::MAX as usize
-        || groups > i32::MAX as usize
-    {
-        return Err(ReadError::Identity.into());
-    }
-    // Keep the mesh alive. No more Python calls until the last row or error.
-    let ptr = Address::new::<usize>(mesh.call_method0("as_pointer")?.extract()?)?;
-    let Some(base) = layout.deform_layer(ptr, uid, vertices)? else {
+    let Some(base) = layer(mesh, uid, vertices, groups)? else {
         return Ok(Visit::Unavailable);
     };
     read_rows(base, vertices, groups, check)?;
     Ok(Visit::Complete)
 }
 
-fn read_rows(
+/// Count memberships for an owned capture, without reading the weight payload.
+/// Only the size crosses the allocation boundary. Visit reopens the layer.
+pub fn membership_count(
+    mesh: &Bound<'_, PyAny>,
+    uid: u64,
+    vertices: usize,
+    groups: usize,
+) -> PyResult<Option<usize>> {
+    let Some(base) = layer(mesh, uid, vertices, groups)? else {
+        return Ok(None);
+    };
+    let mut total = 0usize;
+    // The count pass has no payload or index scratch.
+    const COUNT_BLOCK: usize = 64 * 1024 / VERT;
+    descriptors::<COUNT_BLOCK>(base, vertices, groups, |_, _, len| {
+        total += len;
+        if total > i32::MAX as usize {
+            return Err(PyValueError::new_err(("shape", "too many memberships")));
+        }
+        Ok(())
+    })?;
+    Ok(Some(total))
+}
+
+fn layer(
+    mesh: &Bound<'_, PyAny>,
+    uid: u64,
+    vertices: usize,
+    groups: usize,
+) -> PyResult<Option<Address>> {
+    let Some(layout) = original_layout(mesh, uid)? else {
+        return Ok(None);
+    };
+    if vertices > i32::MAX as usize || groups > i32::MAX as usize {
+        return Err(ReadError::Identity.into());
+    }
+    // Keep the mesh alive. No more Python calls until the last row or error.
+    let ptr = Address::new::<usize>(mesh.call_method0("as_pointer")?.extract()?)?;
+    Ok(layout.deform_layer(ptr, uid, vertices)?)
+}
+
+// MDeformVert is { MDeformWeight *dw, int totweight, int flag }.
+const VERT: usize = 16;
+
+fn descriptors<const BLOCK: usize>(
     base: Address,
     vertices: usize,
     groups: usize,
-    mut check: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
+    mut accept: impl FnMut(usize, Option<Address>, usize) -> PyResult<()>,
 ) -> PyResult<()> {
-    // MDeformVert is { MDeformWeight *dw, int totweight, int flag }.
-    const VERT: usize = 16;
-    const WEIGHT: usize = 8;
-    const BLOCK: usize = 64 * 1024 / VERT;
     let mut block = vec![0; vertices.min(BLOCK) * VERT];
-    let mut bytes = Vec::new();
-    let mut row = Vec::new();
     for start in (0..vertices).step_by(BLOCK) {
         let chunk = &mut block[..(vertices - start).min(BLOCK) * VERT];
         base.read(start * VERT, chunk)?;
@@ -132,28 +182,10 @@ fn read_rows(
                     "invalid deform row length",
                 )));
             }
-            row.clear();
-            if len > 0 {
-                let storage = Address::field::<i32>(vertex, 0)?;
-                let len = len as usize;
-                let size = len * WEIGHT;
-                bytes
-                    .try_reserve(size.saturating_sub(bytes.len()))
-                    .map_err(|_| PyMemoryError::new_err("deform row bytes"))?;
-                row.try_reserve(len)
-                    .map_err(|_| PyMemoryError::new_err("deform row values"))?;
-                bytes.resize(size, 0);
-                storage.read(0, &mut bytes)?;
-                row.extend(
-                    bytes
-                        .as_chunks::<WEIGHT>()
-                        .0
-                        .iter()
-                        .map(|w| (int(w, 0), f32::from_bits(int(w, 4) as u32))),
-                );
-                row.sort_unstable_by_key(|x| x.0);
-            }
-            check(start + j, &row)?;
+            let storage = (len > 0)
+                .then(|| Address::field::<i32>(vertex, 0))
+                .transpose()?;
+            accept(start + j, storage, len as usize)?;
         }
     }
     Ok(())
@@ -170,14 +202,8 @@ mod tests {
         for len in [1, 3, u32::MAX as usize] {
             let table = [weight.as_ptr() as usize, 1, 0, len];
             let base = Address::new::<usize>(table.as_ptr() as usize).unwrap();
-            let mut seen = 0;
-            let result = read_rows(base, 2, 2, |i, row| {
-                assert_eq!(i, 0);
-                assert_eq!(row, &[(1, 0.25)]);
-                seen += 1;
-                Ok(())
-            });
-            assert_eq!(seen, 1);
+            // Validate descriptors before publishing any row of this block.
+            let result = read_rows(base, 2, 2, |_, _| panic!("published a malformed block"));
             assert!(result.is_err());
         }
     }

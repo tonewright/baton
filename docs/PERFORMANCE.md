@@ -69,11 +69,63 @@ the final target's packed runs required verified recovery in reverse order.
 
 ## Transaction weight checks
 
-The [native deform reader](INTEGRATION.md#native-deform-reader) reads
-the current weights of each vertex in one copy. It avoids per-membership
-Python objects and a temporary BMesh. Other builds use streamed RNA.
+### Interrupted Apply
+
+A 100,000-vertex triangle grid with 336,424 memberships was interrupted
+after half its forward runs, reaching 99,547 of 199,094 destinations.
+These Windows x64 medians compare `7a5ca26` with indexed journal checks
+and selective rollback. Both builds ran in one process per host with
+alternating order after warm-up.
+
+| Blender | Native journal weights | Inverse writes | Complete recovery |
+|---|---:|---:|---:|
+| 4.5.9 LTS | 63.7 → 35.3 ms | 411.9 → 210.9 ms | 511.9 → 283.1 ms |
+| 5.1.2 | 75.3 → 46.9 ms | 372.3 → 192.0 ms | 469.8 → 270.4 ms |
+
+The weight column isolates eight paired measurements in the same interrupted
+revision, averaging three reads per measurement. Inverse and recovery
+medians cover six paired faults. Complete recovery includes graph updates,
+the live journal check, inverse writes and final verification. A separate
+dense reference checked every restored row. Results depend on which
+destinations the write reached and how many distinct weights need restoring.
+
+The [profile command](INTEGRATION.md#reproduce-the-profiles) prints the
+installed build's journal weight time and the target restore time through
+inverse writes. The latter excludes graph updates and final readback.
+
+### Native row reads
+
+The [native deform reader](INTEGRATION.md#native-deform-reader) groups
+nearby sparse rows into [bounded copies](MEMORY.md#choosing-a-reader).
+The benefit depends on how closely Blender allocated the rows. Widely
+scattered rows can still require one copy per nonempty vertex.
+The reader avoids per-membership Python objects and a temporary BMesh.
+Other builds use streamed RNA.
 The [capture options](MEMORY.md#choosing-a-reader) control preview and
 planning reads outside a transaction.
+
+`--profile` reports the native weight comparison separately from the
+complete transaction check. This includes reconstructing the expected
+rows from the journal during recovery. The weight timings exclude geometry,
+the graph refresh and inverse writes.
+
+On the 100,000-vertex triangle grid with 336,424 memberships, the
+current probe produced these medians in milliseconds after one warm-up
+and six measured rounds. Complete checks include geometry and metadata.
+The native column uses both accelerated geometry and batched weight
+reads. The last column times weights independently in a separate loop.
+Host load can vary between loops, so the columns are not additive.
+
+| Blender | Check | Streamed RNA | Native | Native weights only |
+| --- | --- | ---: | ---: | ---: |
+| 4.5.9 LTS | Preflight | 226.10 | 12.22 | 8.12 |
+| 4.5.9 LTS | Edited state | 211.20 | 12.49 | 9.07 |
+| 4.5.9 LTS | Recovery journal | 267.60 | 38.95 | 43.45 |
+| 5.1.2 | Preflight | 233.83 | 12.69 | 8.19 |
+| 5.1.2 | Edited state | 242.43 | 13.99 | 10.29 |
+| 5.1.2 | Recovery journal | 277.17 | 58.49 | 49.30 |
+
+### Previous single-row native reader
 
 On Windows x64, a 100,000-vertex triangle grid had 336,424 memberships.
 These medians include geometry and metadata checks. Each comparison
@@ -154,8 +206,8 @@ during preflight on both hosts. The adapter can release each geometry
 column after comparison, retaining face offsets for triangulation. It then
 compares one sorted weight row at a time. This avoids building 3,091,396
 bytes of sparse columns on this fixture, plus any Rust copy needed to
-check an edited or interrupted state. Recovery still needs one byte per
-planned destination to track write progress.
+check an edited or interrupted state. At that revision recovery used one byte
+per planned destination. See [current journal storage](MEMORY.md#interrupted-writes).
 
 These Python peaks exclude native allocations, including the former
 temporary BMesh and the retained Rust edit. All transaction checks and
@@ -238,6 +290,19 @@ an owned guard, three edits and selection evidence. It applies the swap,
 reverts it, then interrupts a second application in the third target.
 It checks all four meshes against independent dense rows after recovery.
 
+After recording memory peaks, the default capture run times the source
+[geometry and rig checks](CONTRACT.md#transaction-reads) separately where
+the wheel exposes the live reader. The columns and live cases read the
+same original after the graph flush and exclude memberships. The live
+case falls back to columns on unqualified hosts.
+
+The same run compares
+preflight of the same three plans. It times a fresh source capture and
+comparison per target, a streamed guard per target and one grouped
+preflight. The last case represents a single synchronous review. Each
+method runs once to warm up and six times in rotating order. The timings
+exclude initial planning, Apply and Revert.
+
 Apply still takes 14 captures on this fixture. It checks all targets
 before writing, checks the guard and each target before its write, reads
 each one back and verifies the batch. With external graph handlers the
@@ -288,8 +353,8 @@ Each target retains the original snapshot and 99,546 destinations at
 16 bytes each. The three edits use 4.56 MiB of change records, excluding
 capacity and allocation overhead. Packed forward and inverse payloads
 are unchanged. The writer sorts at most 8,192 weights at once and
-keeps no per-vertex Python journal. The progress check still needs one
-byte per destination.
+keeps no per-vertex Python journal. At that revision the progress check
+used one byte per destination.
 
 The probe replays the packed writes against a call counter outside the timed
 runs. This measures writer scratch space with `tracemalloc` separately from

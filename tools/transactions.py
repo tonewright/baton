@@ -96,6 +96,58 @@ def failure(code, fn, *args, **kwargs):
     raise AssertionError(f"expected {code}")
 
 
+def diagnostics(adapter, fixture, rig, weights):
+    class BrokenError(RuntimeError):
+        def __str__(self):
+            raise AssertionError("exception formatting during recovery")
+
+    assert baton.diagnostic(MemoryError()).code == "memory"
+    assert baton.diagnostic(ValueError("stale", object())).code == "transaction"
+    assert baton.diagnostic(ValueError("bad code", "detail")).code == "transaction"
+    assert baton.diagnostic(ValueError("ok", "unexpected")).code == "transaction"
+    assert baton.diagnostic(RuntimeError("line one\nline two")).detail == "line one line two"
+
+    write = baton._write
+    for fail_inverse in (False, True):
+        meshes = [fixture(rig, 3) for _ in range(2)]
+        plans = [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
+        original = [weights(m) for m in meshes]
+        cause = BrokenError("forward failed")
+        restored = []
+
+        def interrupt(ob, runs, journal):
+            if journal is None:
+                restored.append(ob)
+                if fail_inverse and ob == meshes[1]:
+                    raise BrokenError("inverse failed")
+            elif ob == meshes[1]:
+                write(ob, runs[:1], journal)
+                raise cause
+            write(ob, runs, journal)
+
+        with patch.object(baton, "_write", interrupt):
+            try:
+                adapter.apply_many(plans)
+            except baton.BatchError as exc:
+                result = exc.result
+                assert exc.__cause__ is cause
+                assert exc.args == exc.diagnostic == baton.diagnostic(exc)
+                assert result.cause == ("transaction", "forward failed")
+                assert result.index == 1 and result.guard_index is None
+                assert str(exc).startswith(f"[{result.code}] ") and "inverse failed" not in str(exc)
+            else:
+                raise AssertionError("expected write failure")
+        assert restored == meshes[::-1] and weights(meshes[0]) == original[0]
+        if fail_inverse:
+            assert result.code == "rollback_failed" and result.statuses == ("restored", "unknown")
+            issue, = result.recovery
+            assert issue == (1, "transaction", "inverse failed")
+            assert issue.target_index == 1 and issue.code == result.cause.code
+        else:
+            assert result.code == "rolled_back" and result.statuses == ("restored", "restored")
+            assert not result.recovery and weights(meshes[1]) == original[1]
+
+
 def reader_failures(adapter, fixture, rig, weights):
     """Lose a live read at each verification boundary of a single write."""
     assert adapter._reader is baton._Reader.LIVE
@@ -133,6 +185,74 @@ def reader_failures(adapter, fixture, rig, weights):
         else:
             assert not result.recovery
 
+    # The first run removes tip memberships. An unexplained change in a
+    # later root run must block *all* inverse writes. A failed or silent
+    # inverse cannot report verified restoration either.
+    write = baton._write
+    for mode in ("drift", "raise", "silent"):
+        mesh = fixture(rig, 3)
+        plan = native.prepare(adapter.capture(mesh))[0]
+        original = weights(mesh)
+        inverses = []
+
+        def interrupt(ob, runs, journal):
+            if journal is None:
+                inverses.append(list(runs))
+                if mode == "raise":
+                    raise RuntimeError("interrupted inverse")
+                return
+            write(ob, runs[:1], journal)
+            if mode == "drift":
+                ob.vertex_groups["root"].add((10,), 0.75 + 2**-24, "REPLACE")
+            raise RuntimeError("interrupted forward")
+
+        with patch.object(baton, "_write", interrupt):
+            result = failure("rollback_failed", adapter.apply, mesh, plan)
+        assert result.statuses == ("unknown",) and weights(mesh) != original
+        assert len(inverses) == (0 if mode == "drift" else 1)
+        assert result.recovery[0][1] == ("transaction" if mode == "raise" else "stale")
+
+
+def recovery_storage(adapter, fixture, rig, weights):
+    """Keep the original exception alive while inspecting private batch storage."""
+    meshes = [fixture(rig, 3) for _ in range(3)]
+    plans = [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
+    original = [weights(m) for m in meshes]
+    write, init = baton._write, baton._Step.__init__
+    steps = []
+    calls = []
+
+    def observe(step, *args):
+        init(step, *args)
+        steps.append(step)
+
+    def released(step):
+        return step.written is step.forward is step.inverse is None
+
+    def interrupt(ob, runs, journal):
+        calls.append(ob)
+        if journal is None:
+            assert all(released(step) for step in steps[1:])
+            return write(ob, runs, None)
+        write(ob, runs[:1], journal)
+        raise RuntimeError("interrupted before the second target")
+
+    with (patch.object(baton._Step, "__init__", observe),
+          patch.object(baton, "_write", interrupt),
+          patch.object(baton, "_inverse_selection", side_effect=MemoryError) as select):
+        try:
+            adapter.apply_many(plans)
+        except baton.BatchError as exc:
+            assert exc.result.code == "rolled_back", exc.result
+            assert exc.result.statuses == ("restored", "untouched", "untouched")
+            assert len(steps) == 3 and all(released(step) for step in steps)
+        else:
+            raise AssertionError("expected interruption")
+        select.assert_called_once()
+    assert calls == [meshes[0], meshes[0]]
+    assert [weights(m) for m in meshes] == original
+    adapter.preflight_many(plans)
+
 
 def interrupt_at(method, plans, stop, *, guards=(), prefix=None):
     """Interrupt one target and verify the exact reverse order of recovery."""
@@ -152,6 +272,95 @@ def interrupt_at(method, plans, stop, *, guards=(), prefix=None):
     assert calls == started + started[::-1]
     assert r.index == stop and r.guard_index is None, r
     assert r.statuses == ("restored",) * len(started) + ("untouched",) * (len(plans) - len(started)), r
+
+
+def staging(adapter, fixture, rig, weights, other):
+    """Keep immutable donor data, check live inputs at each review boundary."""
+    donor, second, *targets = [fixture(rig) for _ in range(5)]
+    data = adapter.capture(donor, selection=True)
+    selection = data["selection"]
+    guard = adapter.guard(data)
+    foreign = other.read_guard(data)
+    expected = native.inspect(data)[0]
+    data["positions"].fill(99)
+    data["weights"][0] = 0.
+    del data
+    assert native.inspect_guard(guard) == expected
+    guards = [(donor, guard, selection), (second, adapter.guard(adapter.capture(second)))]
+    plans = [(ob, native.prepare(adapter.capture(ob))[0]) for ob in targets]
+    original = [weights(ob) for ob in targets]
+    untouched = ("untouched",) * len(targets)
+
+    with (patch.object(adapter, "capture", side_effect=AssertionError),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError),
+          patch.object(baton, "_write", side_effect=AssertionError)):
+        for reader in baton._Reader:
+            with patch.object(adapter, "_reader", reader):
+                adapter.check_guard(donor, guard, selection=selection)
+                adapter.preflight(*plans[0], guards=guards)
+                with patch.object(adapter, "_check", wraps=adapter._check) as check:
+                    assert adapter.preflight_many(plans, guards=guards) is None
+                    assert check.call_count == len(plans) + len(guards)
+                    assert [c.args[0] for c in check.call_args_list if c.kwargs.get("guard")] == [donor, second]
+                second.vertex_groups["mask"].add([0], 0.75, "REPLACE")
+                r = failure("stale", adapter.preflight_many, plans, guards=guards)
+                assert r.guard_index == 1 and r.index is None and r.statuses == untouched
+                assert "source changed" in r.cause[1]
+                second.vertex_groups["mask"].add([0], 0.125, "REPLACE")
+        # A matching streamed check never repacks sparse exchange columns.
+        with patch.object(baton, "_columns", side_effect=AssertionError):
+            adapter.check_guard(donor, guard)
+            adapter.preflight_many(plans, guards=guards)
+            with patch.object(baton._Reader, "check", side_effect=ValueError("capture", "read failed")):
+                r = failure("capture", adapter.check_guard, donor, guard)
+                assert r.guard_index == 0 and not r.statuses
+        failure("empty", adapter.preflight_many, [])
+        failure("direction", adapter.preflight_many, [], "revert", guards=guards)
+        failure("empty", adapter.apply_many, [], guards=guards)
+        failure("alias", adapter.preflight_many, plans, guards=guards + guards[:1])
+        failure("alias", adapter.preflight, *plans[0], guards=[(targets[0], guard)])
+        failure("selection", adapter.check_guard, donor, guard, selection=object())
+        failure("guard_type", adapter.check_guard, donor, foreign)
+        selected = donor.data.vertices[0].select
+        donor.data.vertices[0].select = not selected
+        r = failure("stale", adapter.check_guard, donor, guard, selection=selection)
+        assert r.guard_index == 0 and r.statuses == ()
+        donor.data.vertices[0].select = selected
+        targets[-1].location.z += 1
+        r = failure("stale", adapter.preflight_many, plans, guards=guards)
+        assert r.index == len(plans) - 1 and r.statuses == untouched
+        targets[-1].location.z -= 1
+        # A graph flush can change the donor or attempt a nested transaction.
+        nested = []
+
+        def on_update(*_):
+            if not nested:
+                try:
+                    adapter.check_guard(donor, guard)
+                except ValueError as exc:
+                    nested.append(exc.args[0])
+                donor.vertex_groups["mask"].add([0], 0.75, "REPLACE")
+
+        handlers = bpy.app.handlers.depsgraph_update_post
+        handlers.append(on_update)
+        try:
+            targets[0].data.update()
+            r = failure("stale", adapter.preflight, *plans[0], guards=guards)
+            assert nested == ["nested"] and r.guard_index == 0 and r.statuses == ("untouched",)
+        finally:
+            handlers.remove(on_update)
+            donor.vertex_groups["mask"].add([0], 0.125, "REPLACE")
+        # A completed preflight must not mask a later source change.
+        adapter.preflight_many(plans, guards=guards)
+        donor.vertex_groups["tip"].remove([3])  # explicit zero
+        r = failure("stale", adapter.apply_many, plans, guards=guards)
+        assert r.guard_index == 0 and r.statuses == untouched
+        donor.vertex_groups["tip"].add([3], 0., "REPLACE")
+    assert [weights(ob) for ob in targets] == original
+    adapter.apply_many(plans, guards=guards)
+    adapter.preflight_many(plans, "revert", guards=guards)
+    adapter.revert_many(plans, guards=guards)
+    assert [weights(ob) for ob in targets] == original
 
 
 def batch(adapter, fixture, rig, weights, other):
@@ -202,6 +411,19 @@ def batch(adapter, fixture, rig, weights, other):
             assert [weights(m) for m in meshes] == initial
     assert adapter.revert_many(plans, guards=guards).statuses == ("restored",) * 3
     assert all(weights(m) == original for m in meshes)
+
+    def moved_source(ob, runs, journal):
+        write(ob, runs, journal)
+        if ob == meshes[0] and journal is not None:
+            source.data.vertices[0].co.z = 0.125
+
+    with patch.object(baton, "_write", moved_source):
+        r = failure("rolled_back", adapter.apply_many, plans, guards=guards)
+    assert r.cause[0] == "stale" and r.guard_index == 0
+    assert r.statuses == ("restored", "untouched", "untouched")
+    assert all(weights(m) == original for m in meshes)
+    assert source.data.vertices[0].co.z == 0.125
+    source.data.vertices[0].co.z = 0
 
     # A guard can fail before the next write or at the final batch check.
     for trigger, next_index in ((meshes[0], 1), (meshes[-1], None)):
@@ -466,18 +688,72 @@ def profile(rig, large, counters, case):
     end = counters()
     for m, original in inputs:
         large["verify"](adapter.capture(m), original)
-    mib = [ready.private, ready.peak_pagefile, success.peak_pagefile, end.peak_pagefile, end.peak_ws]
-    print("Batch", case, "planned private MiB", round(planned.private/2**20, 1),
-          "Apply captures", reads, "ms", {k:round(v,1) for k,v in times.items()},
-          "main thread CPU ms", {k:round(cpu[k],1) for k in ("apply", "revert", "recovery")},
-          "MiB ready/previous peak/apply peak/end peak/peak WS",
-          [round(v/2**20,1) for v in mib], flush=True)
+    memory = dict(ready_private=ready.private, planned_private=planned.private, prior_peak=ready.peak_pagefile,
+                  apply_peak=success.peak_pagefile, final_peak=end.peak_pagefile, peak_working_set=end.peak_ws)
+    emit("batch", case=case, apply_captures=reads, elapsed_ms={k: round(v, 1) for k, v in times.items()},
+         main_thread_ms={k: round(cpu[k], 1) for k in ("apply", "revert", "recovery")},
+         memory_mib={k: round(v / 2**20, 1) for k, v in memory.items()})
 
     if case == "batch-bmesh":
         # Keep the extra timing runs outside the process peak measurements.
+        compare_structure(*guards[0][:2])
+        compare_staging(adapter, targets, guards)
         compare_writers(adapter, targets, guards)
         for mesh, original in inputs:
             large["verify"](adapter.capture(mesh), original)
+
+
+def compare_structure(source, guard):
+    """Include every live geometry and rig field but exclude weight reads."""
+    from statistics import median
+    from time import perf_counter
+
+    if not hasattr(guard, "_matches_live_structure"):
+        return
+    checks = {"columns": guard._matches_structure, "live": guard._matches_live_structure}
+    samples = {key: [] for key in checks}
+    for i in range(7):
+        for key in reversed(checks) if i % 2 else checks:
+            start = perf_counter()
+            state = baton.capture(source, _refresh=False, _geometry_only=True)
+            assert checks[key](state)
+            del state
+            if i:
+                samples[key].append((perf_counter() - start) * 1000)
+    emit("geometry_rig", median_ms={k: round(median(v), 2) for k, v in samples.items()})
+
+
+def compare_staging(adapter, targets, guards):
+    """Compare separate review actions with one synchronous batch review."""
+    from statistics import median
+    from time import perf_counter
+
+    def recapture():
+        for ob, plan, selection in targets:
+            for source, guard, evidence in guards:
+                guard.check(adapter.capture(source))
+                evidence.check(source)
+            adapter.preflight(ob, plan, selection=selection)
+
+    def streamed():
+        for ob, plan, selection in targets:
+            adapter.preflight(ob, plan, selection=selection, guards=guards)
+
+    def grouped():
+        adapter.preflight_many(targets, guards=guards)
+
+    methods = (recapture, streamed, grouped)
+    samples = {method: [] for method in methods}
+    for method in methods:
+        method()
+    # Give each method the same number of turns in each position.
+    for i in range(len(methods)):
+        order = methods[i:] + methods[:i]
+        for method in (*order, *reversed(order)):
+            start = perf_counter()
+            method()
+            samples[method].append((perf_counter() - start) * 1000)
+    emit("staging", median_ms={m.__name__: round(median(v), 1) for m, v in samples.items()})
 
 
 def compare_writers(adapter, targets, guards):
@@ -498,8 +774,9 @@ def compare_writers(adapter, targets, guards):
                 end, end_cpu = perf_counter(), thread_time()
             runs[name].append((applied - start, end - applied, apply_cpu - cpu, end_cpu - apply_cpu))
     for name, samples in runs.items():
-        print("Paired", name, "median ms (apply, revert, apply CPU, revert CPU)",
-              [round(1000 * median(column), 1) for column in zip(*samples)], flush=True)
+        stages = ("apply", "revert", "apply_cpu", "revert_cpu")
+        emit("writer", case=name, median_ms={k: round(1000 * median(v), 1)
+                                             for k, v in zip(stages, zip(*samples), strict=True)})
 
 
 def provision(adapter, fixture, rig, weights):
