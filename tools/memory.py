@@ -4,6 +4,7 @@ import ctypes as ct
 from ctypes import wintypes
 import gc
 import hashlib
+from statistics import median
 from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -129,6 +130,53 @@ class MeasuredMesh:
 
 def forbid_copy(**kwargs):
     raise AssertionError("low-memory capture requested a BMesh")
+
+
+def sparse(rig, large, run):
+    """Measure extraction alone, before any second reader can affect the peak."""
+    ob, original = large["grid"](rig, 500, 400, 262144)
+    decorate(ob, "keys")
+    bpy.context.view_layer.update()
+    before = fingerprint(ob.data)
+    assert baton._can_copy_weights(ob)
+
+    def read(points):
+        return baton._memberships(ob.data, False, native._deform_columns, original=ob if points else None)
+
+    copy_weights = baton._copy_weights
+
+    def checked_copy(bm, source):
+        copied = copy_weights(bm, source)
+        assert copied and len(bm.verts) == len(original)
+        assert not len(bm.edges) and not len(bm.faces)
+        assert not len(bm.verts.layers.shape) and not len(bm.verts.layers.float_vector)
+        return copied
+
+    points = run == "sparse-points"
+    gc.collect()
+    ready = report("ready")
+    with patch.object(baton, "_copy_weights", wraps=checked_copy) as copy:
+        rows = read(points)
+        assert copy.call_count == int(points)
+    end = report("extracted")
+    delta = (end.peak_pagefile - ready.private) / 2**20
+    print(run, "peak commit above ready MiB",
+          round(delta, 2) if end.peak_pagefile > ready.peak_pagefile else "masked by setup", flush=True)
+    large["verify"](dict(zip(("offsets", "members", "weights"), rows, strict=True)), original)
+    reference = baton._memberships(ob.data, True, native._deform_columns)
+    for column, expected in zip(rows, reference, strict=True):
+        assert column.tobytes() == expected.tobytes()
+    del rows, reference, column, expected
+    if points:
+        samples = [[], []]
+        for i in range(7):
+            for use_points in ((False, True) if i % 2 else (True, False)):
+                tick = perf_counter()
+                read(use_points)
+                if i:
+                    samples[use_points].append((perf_counter() - tick) * 1000)
+        print("Full / vertex-only median ms", *(round(median(s), 2) for s in samples), flush=True)
+    assert fingerprint(ob.data) == before
 
 
 def measure(rig, large, run):

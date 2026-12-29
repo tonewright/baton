@@ -35,6 +35,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--profile", action="store_true", help="also measure larger varied skins")
     mode.add_argument("--memory", action="store_true", help="profile Windows process memory in separate runs")
+    mode.add_argument("--sparse-profile", action="store_true", help="compare full and vertex-only membership reads")
     mode.add_argument("--batch-profile", action="store_true", help="measure guarded three-target transactions per reader")
     parser.add_argument("blender", type=Path, nargs="+")
     scratch = ROOT / ".work"
@@ -43,6 +44,10 @@ if __name__ == "__main__":
     for exe in args.blender:
         cases = ("batch",) if args.batch_profile else ("plain", "layers", "keys100", "keys")
         runs = [f"{case}-{reader}" for case in cases for reader in ("bmesh", "direct")]
-        for case in runs if args.memory or args.batch_profile else (None,):
+        if args.sparse_profile:
+            runs = ("sparse-full", "sparse-points")
+        elif not (args.memory or args.batch_profile):
+            runs = (None,)
+        for case in runs:
             with tempfile.TemporaryDirectory(dir=scratch) as home:
                 verify(exe.resolve(strict=True), Path(home), args.profile, case)

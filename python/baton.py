@@ -82,22 +82,85 @@ def _python_columns(vertices, layer, offsets, members, weights):
         end(len(members))
 
 
-def _memberships(mesh, low_memory, pack):
+# The copy operator refreshes the graph. On the mixed authoring workload
+# that cost outweighed the topology savings on small pieces.
+_COPY_MIN_CORNERS = 100_000
+
+
+def _can_copy_weights(ob):
+    # Never introduce an operator or a graph update into a transaction,
+    # interactive session, or capture with graph callbacks.
+    return (bpy.app.background and len(ob.data.loops) >= _COPY_MIN_CORNERS
+            and len(ob.vertex_groups) > 0 and ob.is_editable and ob.data.is_editable
+            and not ob.override_library and not ob.data.override_library
+            and not hasattr(threading.main_thread(), _BUSY)
+            and not bpy.app.handlers.depsgraph_update_pre
+            and not bpy.app.handlers.depsgraph_update_post
+            and bpy.context.mode == "OBJECT")
+
+
+def _copy_weights(bm, ob):
+    # Keep both IDs unlinked. Explicit removal invalidates their Python
+    # wrappers even when a caller retains a traceback from the operator.
+    try:
+        points = bpy.data.meshes.new("Baton weights")
+    except RuntimeError:
+        # Some read-only callbacks forbid creating temporary data.
+        return False
+    try:
+        points.vertices.add(len(ob.data.vertices))
+        target = bpy.data.objects.new("Baton weights", points)
+        try:
+            if not _copy_to_target(ob, target):
+                return False
+            bm.from_mesh(points, face_normals=False, vertex_normals=False, use_shape_key=False)
+        finally:
+            bpy.data.objects.remove(target, do_unlink=False)
+    finally:
+        bpy.data.meshes.remove(points, do_unlink=False)
+    return True
+
+
+def _copy_to_target(ob, target):
+    # Blender copies rows by vertex index, including explicit zero weights.
+    # The only destination must be the new object, regardless of selection.
+    context = bpy.context
+    with context.temp_override(object=ob, active_object=ob, selected_objects=[target],
+                               selected_editable_objects=[target]):
+        copy = bpy.ops.object.vertex_group_copy_to_selected
+        if (context.object != ob or context.active_object != ob
+                or list(context.selected_editable_objects) != [target] or not copy.poll()):
+            return False
+        try:
+            status = copy("EXEC_DEFAULT", False)
+        except RuntimeError:
+            return False
+        if status != {"FINISHED"}:
+            return False
+    # Blender can finish without copying a palette with no deform layer.
+    return [g.name for g in target.vertex_groups] == [g.name for g in ob.vertex_groups]
+
+
+def _memberships(mesh, low_memory, pack, *, original=None):
     if low_memory:
         return _columns(mesh.vertices, pack=pack)
     # BMDeformVert.items reads each variable-length row in C. Never write the
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
     try:
-        # Both hosts skip shape-key layers when importing into an initialized
-        # BMesh. A scratch integer keeps a missing deform layer detectable.
-        # use_shape_key=False alone only selects the base coordinates.
-        if mesh.shape_keys is not None:
-            bm.verts.layers.int.new()
-        bm.from_mesh(mesh, face_normals=False, vertex_normals=False, use_shape_key=False)
+        copied = original is not None and _can_copy_weights(original) and _copy_weights(bm, original)
+        if not copied:
+            # A scratch integer skips shape keys while keeping a missing
+            # deform layer detectable. use_shape_key=False alone does not.
+            if mesh.shape_keys is not None:
+                bm.verts.layers.int.new()
+            bm.from_mesh(mesh, face_normals=False, vertex_normals=False, use_shape_key=False)
         if len(bm.verts) != len(mesh.vertices):
             raise ValueError("identity", "deform layer vertex count changed while reading mesh")
         layer = bm.verts.layers.deform.active
+        if copied and layer is None:
+            # Never infer an empty source from a missing temporary layer.
+            return _columns(mesh.vertices, pack=pack)
         if layer is None:
             return (np.zeros(len(mesh.vertices) + 1, np.intc),
                     np.empty(0, np.intc), np.empty(0, np.float32))
@@ -134,6 +197,11 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack):
         raise ValueError("binding", "enable vertex groups and viewport, disable envelopes and modifier mask")
     rig = mod.object
     _original(rig, "ARMATURE")
+    source = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()) if evaluated else ob
+    mesh = source.data
+    # Finish any graph refresh before collecting metadata and geometry.
+    original = ob if refresh and not evaluated and not writing else None
+    offsets, members, weights = _memberships(mesh, low_memory, pack, original=original)
     binding = repr((mod.persistent_uid, mod.use_deform_preserve_volume, mod.use_multi_modifier))
     scene = bpy.context.scene
     ids = tuple(x.session_uid for x in (scene, ob, ob.data, rig, rig.data))
@@ -151,8 +219,6 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack):
         palette[bone.name] = len(bones)
         bones.append((bone.name, parent, bone.use_deform, _matrix(bone.matrix_local), bone.length))
 
-    source = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()) if evaluated else ob
-    mesh = source.data
     groups = []
     for group in source.vertex_groups:
         if group.index != len(groups):
@@ -162,7 +228,6 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack):
     if len(mesh.polygons):
         mesh.polygons.foreach_get("loop_start", faces[:-1])
     faces[-1] = len(mesh.loops)
-    offsets, members, weights = _memberships(mesh, low_memory, pack)
     return dict(contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated, metres_per_unit=scale,
                 mesh_world=_matrix(source.matrix_world), rig_world=_matrix(rig.matrix_world),
                 bones=bones, groups=groups,

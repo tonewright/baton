@@ -144,6 +144,7 @@ Run the modes separately after building the probe. None sets a timing threshold.
 
 ```powershell
 python tools/check.py --profile $env:BLENDER_45 $env:BLENDER_51
+python tools/check.py --sparse-profile $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
@@ -151,6 +152,8 @@ python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 `--profile` times [triangle capture and matching checks](PERFORMANCE.md#authoring-capture-and-verification),
 then compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
+`--sparse-profile` isolates [sparse extraction](MEMORY.md#background-weight-extraction)
+on the 200k keyed grid with full and vertex-only BMesh inputs.
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.
 `--batch-profile` measures [three targets and one guarded source](PERFORMANCE.md#batch-measurements)

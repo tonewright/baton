@@ -90,6 +90,12 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
+For large meshes in background Blender, Baton can copy just the vertex
+weights into a temporary mesh. On the [200k-vertex test](docs/MEMORY.md#background-weight-extraction)
+in Blender 5.1.2, extraction took 151 ms instead of 203 ms and added
+25 MiB of peak commit instead of 164 MiB. This optimization applies to
+initial capture. Edit checks keep their existing graph update boundaries.
+
 On an [already triangulated 100k-vertex mesh](docs/PERFORMANCE.md#authoring-capture-and-verification),
 matching guard checks use at most 64 KiB of numeric scratch. On Blender 5.1.2
 the median check fell from 18.0 to 7.0 ms and capture from 205.8 to 186.7 ms.

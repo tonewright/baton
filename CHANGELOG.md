@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Reduced memory and time for [sparse weight extraction](docs/MEMORY.md#background-weight-extraction)
+  during large background captures. Interactive sessions, evaluated meshes,
+  low-memory reads and transactions keep their existing readers.
 - Read positions from the built-in point attribute and construct corner
   triples directly when every face is triangular. Mixed meshes still use
   Blender's tessellation.

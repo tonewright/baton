@@ -68,6 +68,13 @@ BMesh throughout the transaction, use one `baton.Adapter(native, low_memory=True
 for capture and writes. Both readers sort memberships by group and read
 topology from the requested mesh.
 
+For [eligible background captures](MEMORY.md#background-weight-extraction)
+Baton populates the BMesh from a temporary mesh containing only vertices
+and their group data. The copy operator can update Blender's dependency
+graph. Baton runs it only during a fresh original capture, before collecting
+the remaining fields. Preflight, writes, guard recaptures and recovery
+never invoke this operator.
+
 The adapter reads the built-in point attribute `position` when its type,
 domain and length match the vertex collection. Otherwise it reads vertex
 coordinates. When every face spans exactly three corners, triangle rows are

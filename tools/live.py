@@ -338,6 +338,85 @@ def empty_columns():
     assert not len(keyed["members"]) and not len(keyed["weights"])
 
 
+def background_weights():
+    import gc
+    from types import SimpleNamespace
+    from unittest.mock import Mock
+
+    # Force the large-mesh branch on a small fixture so we can inspect
+    # every row, including a zero, an empty row and a locked mask.
+    mesh = fixture(rig, 3)
+    mesh.vertex_groups["mask"].lock_weight = True
+    mesh.vertex_groups["tip"].remove([7])
+    mesh.vertex_groups["mask"].remove([7])
+    mesh.vertex_groups["root"].add([8], 0.123456, "REPLACE")
+    other = fixture(rig, 3)
+    other.select_set(True)
+    bpy.context.view_layer.objects.active = other
+    direct = baton.Adapter(native, low_memory=True)
+    expected = direct.capture(mesh)
+    adapter = probe.adapter
+
+    def scene_state():
+        return (bpy.context.active_object, tuple(bpy.context.selected_objects),
+                tuple(bpy.data.objects), tuple(bpy.data.meshes), bpy.data.is_dirty,
+                weights(other), weights(mesh), mesh.vertex_groups.active_index)
+
+    initial = scene_state()
+    assert not baton._can_copy_weights(mesh)
+    with patch.object(baton, "_COPY_MIN_CORNERS", 0):
+        assert baton._can_copy_weights(mesh)
+        with patch.object(baton, "bpy", SimpleNamespace(app=SimpleNamespace(background=False))):
+            assert not baton._can_copy_weights(mesh)
+        with patch.object(baton, "_copy_weights", wraps=baton._copy_weights) as copy:
+            data = adapter.capture(mesh)
+            copy.assert_called_once()
+        for field in ("offsets", "members", "weights"):
+            assert expected[field].tobytes() == data[field].tobytes()
+        assert scene_state() == initial
+        native.read_guard(expected).check(data)
+        # If Blender refuses the operator after polling, the untouched
+        # BMesh must be populated from the original mesh instead.
+        failure = RuntimeError("operator unavailable")
+        op = Mock(side_effect=failure)
+        op.poll.return_value = True
+        ops = SimpleNamespace(object=SimpleNamespace(vertex_group_copy_to_selected=op))
+        api = SimpleNamespace(app=bpy.app, context=bpy.context, data=bpy.data, ops=ops)
+        with patch.object(baton, "bpy", api):
+            native.read_guard(expected).check(adapter.capture(mesh))
+            op.assert_called_once()
+            # The exception still holds the operator frame during collection.
+            assert failure.__traceback__ is not None
+            gc.collect()
+            op.side_effect = [{"CANCELLED"}, {"FINISHED"}]
+            for _ in range(2):
+                native.read_guard(expected).check(adapter.capture(mesh))
+        with patch.object(baton, "_copy_to_target", side_effect=RuntimeError("interrupted")):
+            refused("capture", adapter.capture, mesh)
+        gc.collect()
+        assert scene_state() == initial
+        plan = native.prepare(data)[0]
+        with patch.object(baton, "_copy_weights", side_effect=AssertionError):
+            direct.capture(mesh)
+            adapter.capture(mesh, evaluated=True)
+            adapter.apply(mesh, plan)
+            adapter.revert(mesh, plan)
+            for handlers in (bpy.app.handlers.depsgraph_update_pre, bpy.app.handlers.depsgraph_update_post):
+                def observer(*args):
+                    pass
+                handlers.append(observer)
+                try:
+                    adapter.capture(mesh)
+                finally:
+                    handlers.remove(observer)
+        assert scene_state() == initial
+        empty = linked(bpy.data.meshes.new("Palette only"))
+        empty.data.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
+        empty.modifiers.new("Skin", "ARMATURE").object = rig
+        empty.vertex_groups.new(name="root")
+        assert not len(adapter.capture(empty)["members"])
+
+
 def column_checks():
     from types import SimpleNamespace as Record
 
@@ -564,6 +643,7 @@ packed_parity()
 stale()
 rest_edit()
 empty_columns()
+background_weights()
 column_checks()
 capture_parity()
 triangle_capture()
@@ -579,11 +659,16 @@ for low in (False, True):
     transactions["grouped_batch"](adapter, fixture, rig, weights)
     transactions["provision"](adapter, fixture, rig, weights)
     transactions["selection"](adapter, fixture, rig, weights, refused)
+# The structural tests installed Baton's receipt observer. Finish that
+# session so the following probes start with a clean background context.
+baton.clear_receipts()
 scripts = Path(__file__).parent
 large = runpy.run_path(str(scripts / "large.py"))
 if "--memory" in sys.argv:
     memory = runpy.run_path(str(scripts / "memory.py"))
-    if sys.argv[-1].startswith("batch-"):
+    if sys.argv[-1].startswith("sparse-"):
+        memory["sparse"](rig, large, sys.argv[-1])
+    elif sys.argv[-1].startswith("batch-"):
         transactions["profile"](rig, large, memory["counters"], sys.argv[-1])
     else:
         memory["measure"](rig, large, sys.argv[-1])

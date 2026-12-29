@@ -11,9 +11,56 @@ Use `baton.Adapter(native)` when latency matters most. For less temporary
 storage use `baton.Adapter(native, low_memory=True)` and call that instance's
 `capture` and `apply`. Both calls then read vertex groups directly from Blender
 one vertex at a time. This avoids copying the rest of the mesh into a BMesh
-on initial capture, preflight, readback and recovery. No scene-size threshold
-selects a reader automatically. The tradeoff depends on the layers, number of
-live snapshots and available memory.
+on initial capture, preflight, readback and recovery. The direct reader
+always uses the original vertex collections, regardless of scene size.
+
+## Background weight extraction
+
+The default reader uses a smaller BMesh for fresh original captures in
+background Object Mode when the mesh has at least 100,000 corners, a
+vertex group and editable object and mesh data without overrides. A graph
+update handler or active Baton transaction disables that path. The corner
+threshold limits the cost of extra graph updates on small meshes. It is
+a performance choice and does not limit the exchange.
+
+The adapter creates one temporary mesh with the source vertex count and
+one unlinked object in `bpy.data`. It checks the source and sole destination in the
+overridden context before running Blender's Copy Vertex Groups to Selected
+operator with undo disabled. It checks group names and order before loading
+the temporary BMesh. It explicitly removes the object and mesh before
+packing or on failure. The source and selected scene objects are untouched.
+Blender's operator uses the editable selection as its destination list in
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/editors/object/object_vgroup.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/editors/object/object_vgroup.cc).
+
+If the operator cannot run or the copied palette differs, Baton imports
+the source mesh as usual. A missing deform layer after a successful copy
+triggers a direct read. Interactive and evaluated captures and all edit
+transactions retain their original paths. This keeps operator-driven graph
+updates outside the interval between a preflight check and a write.
+
+### Measurements
+
+Run [`--sparse-profile`](INTEGRATION.md#reproduce-the-profiles) on Windows
+x64. The grid has 200,000 vertices, two UV maps, custom attributes, Basis
+and 24 other shape keys. Each cell compares the full BMesh input with
+the vertex-only input. Both use the same Rust membership packer.
+
+| Blender | Median extraction | Added peak commit |
+| --- | ---: | ---: |
+| 4.5.9 LTS | 205.75 → 132.61 ms | 170.79 → 28.63 MiB |
+| 5.1.2 | 203.47 → 151.42 ms | 164.15 → 25.29 MiB |
+
+Timings cover six alternating pairs after a warm-up per reader in the same
+process. Memory uses one fresh process per reader and host. Added peak
+commit subtracts private usage just before extraction from peak commit
+through extraction. These figures exclude capture of the other columns,
+plan preparation and checked Apply. Allocator reuse and system load vary.
+
+The probe checks group IDs, offsets and weights against the dense reference
+and compares their bytes with the direct reader. It checks that the smaller
+BMesh contains no edges, faces, shape keys or custom point vectors. It
+fingerprints the source layers again at the end.
 
 ## Shape-key memory
 
