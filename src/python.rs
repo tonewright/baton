@@ -5,7 +5,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::{PyBytes, PyMemoryView, PySlice};
+use pyo3::types::{PyBytes, PyMemoryView, PySlice, PyTuple};
 
 /// Convert an exchange error to Python's `ValueError(code, detail)`.
 pub fn diagnostic(Error(code, detail): Error) -> PyErr {
@@ -576,7 +576,7 @@ fn _deform_columns(
     let mut ids = Column::default();
     let mut values = Column::default();
     let mut count = 0i32;
-    visit_rows(vertices, layer, row_count(py, vertices)?, |_, row| {
+    visit_rows(vertices, layer, row_count(py, vertices)?, None, |_, row| {
         for &(g, w) in row {
             count = count
                 .checked_add(1)
@@ -617,7 +617,8 @@ fn check_rows(
         }
         return Ok(());
     }
-    visit_rows(vertices, layer, n, |i, row| {
+    let offsets = expected.original_offsets();
+    visit_rows(vertices, layer, n, Some(offsets), |i, row| {
         if expected.matches(i, row.iter().copied()) {
             return Ok(());
         }
@@ -659,10 +660,84 @@ fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
     Ok(n)
 }
 
+// In repeated tests on 4.5 and 5.1, two foreach_get calls consistently
+// beat per-membership RNA iteration from eight entries per vertex.
+const BULK_ROW_MIN: usize = 8;
+// Bound reuse across varying widths. A collision replaces scratch only.
+const ROW_BUFFER_SLOTS: usize = 8;
+
+struct RowBuffer<'py, T: Element> {
+    args: Bound<'py, PyTuple>,
+    buffer: PyBuffer<T>,
+    values: Vec<T>,
+    invalid: T,
+}
+
+impl<'py, T: Element + Copy> RowBuffer<'py, T> {
+    fn new(
+        array: &Bound<'py, PyAny>,
+        name: &str,
+        format: &str,
+        len: usize,
+        invalid: T,
+    ) -> PyResult<Self> {
+        let py = array.py();
+        let data = array
+            .call1((format, [0]))?
+            .call_method1("__mul__", (len,))?;
+        let buffer = PyBuffer::get(&data)?;
+        let args = (name, data).into_pyobject(py)?;
+        Ok(Self {
+            args,
+            buffer,
+            values: vec![invalid; len],
+            invalid,
+        })
+    }
+
+    fn read(&mut self, get: &Bound<'_, PyAny>) -> PyResult<()> {
+        let py = get.py();
+        // A short or silent read must never reuse the previous vertex.
+        self.values.fill(self.invalid);
+        self.buffer.copy_from_slice(py, &self.values)?;
+        get.call1(&self.args)?;
+        self.buffer.copy_to_slice(py, &mut self.values)
+    }
+}
+
+struct RowBuffers<'py> {
+    groups: RowBuffer<'py, i32>,
+    weights: RowBuffer<'py, f32>,
+}
+
+impl<'py> RowBuffers<'py> {
+    fn new(py: Python<'py>, len: usize) -> PyResult<Self> {
+        let array = py.import("array")?.getattr("array")?;
+        Ok(Self {
+            groups: RowBuffer::new(&array, "group", "i", len, -1)?,
+            weights: RowBuffer::new(&array, "weight", "f", len, f32::NAN)?,
+        })
+    }
+
+    fn read(&mut self, get: &Bound<'_, PyAny>, scratch: &mut Vec<(i32, f32)>) -> PyResult<()> {
+        self.groups.read(get)?;
+        self.weights.read(get)?;
+        scratch.extend(
+            self.groups
+                .values
+                .iter()
+                .copied()
+                .zip(self.weights.values.iter().copied()),
+        );
+        Ok(())
+    }
+}
+
 fn visit_rows(
     vertices: &Bound<'_, PyAny>,
     layer: &Bound<'_, PyAny>,
     n: usize,
+    original_offsets: Option<&[i32]>,
     mut visit: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
 ) -> PyResult<()> {
     use pyo3::types::{PyList, PyString};
@@ -674,6 +749,8 @@ fn visit_rows(
     let weight = PyString::intern(py, "weight");
     let index = PyString::intern(py, "index");
     let items = PyString::intern(py, "items");
+    let foreach = PyString::intern(py, "foreach_get");
+    let mut bulk: [Option<RowBuffers<'_>>; ROW_BUFFER_SLOTS] = [const { None }; ROW_BUFFER_SLOTS];
     for (i, v) in vertices.try_iter()?.enumerate() {
         let v = v?;
         if i >= n || v.getattr(&index)?.extract::<i64>()? != i as i64 {
@@ -684,12 +761,27 @@ fn visit_rows(
         }
         scratch.clear();
         if layer.is_none() {
-            for pair in v.getattr(&row_attr)?.try_iter()? {
-                let pair = pair?;
-                scratch.push((
-                    pair.getattr(&group)?.extract::<i32>()?,
-                    pair.getattr(&weight)?.extract::<f32>()?,
-                ));
+            let row = v.getattr(&row_attr)?;
+            // Original widths are a performance hint only. Insertions,
+            // removals and external edits can all change the live length.
+            if original_offsets.is_some_and(|o| (o[i + 1] - o[i]) as usize >= BULK_ROW_MIN)
+                && let len @ BULK_ROW_MIN.. = row.len()?
+                && let Some(get) = row.getattr_opt(&foreach)?
+            {
+                let slot = &mut bulk[len % ROW_BUFFER_SLOTS];
+                let buffers = match slot {
+                    Some(b) if b.groups.values.len() == len => b,
+                    _ => slot.insert(RowBuffers::new(py, len)?),
+                };
+                buffers.read(&get, &mut scratch)?;
+            } else {
+                for pair in row.try_iter()? {
+                    let pair = pair?;
+                    scratch.push((
+                        pair.getattr(&group)?.extract::<i32>()?,
+                        pair.getattr(&weight)?.extract::<f32>()?,
+                    ));
+                }
             }
         } else {
             let row = v.get_item(layer)?.call_method0(&items)?;

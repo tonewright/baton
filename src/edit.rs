@@ -96,6 +96,11 @@ impl<'a> ExpectedRows<'a> {
         self.old.offsets.len() - 1
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn original_offsets(&self) -> &'a [i32] {
+        &self.old.offsets
+    }
+
     // Called once per vertex in order. Only validated original offsets
     // index the plan. Exhaust each observed row, including empty rows.
     pub(crate) fn matches(

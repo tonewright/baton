@@ -2,9 +2,41 @@
 
 ## Transaction weight checks
 
+The adapter reads Blender's original vertex groups for every transaction
+check, including diagnostic reads. No temporary BMesh is needed. This
+reduces peak memory and costs more time on sparsely weighted meshes.
+The [capture options](MEMORY.md#choosing-a-reader) still control preview
+and planning reads outside a transaction.
+
+On Windows x64, a 100,000-vertex triangle grid had 336,424 memberships.
+The table compares the BMesh path in `3f9c67d` with direct transaction
+reads. Times are medians of six alternating pairs after warm-up.
+The recovery column covers the journal check after half the forward
+runs completed, excluding inverse writes and final verification.
+
+| Blender | Preflight | Apply readback | Recovery check | Added peak commit at preflight |
+| --- | ---: | ---: | ---: | ---: |
+| 4.5.9 LTS | 131 → 267 ms | 156 → 278 ms | 173 → 299 ms | 69.6 → ≤8.4 MiB |
+| 5.1.2 | 138 → 252 ms | 151 → 250 ms | 182 → 292 ms | 79.1 → ≤7.1 MiB |
+
+Memory measurements used a fresh process for each build and host. The
+baseline is private usage just before preflight. The process set a new
+commit peak during the BMesh read. Direct reads stayed below the setup
+peak, so the table reports an upper bound on the increase. Allocator
+reuse and system load vary.
+
+The matching wheel switches to two bulk field reads for wide rows.
+On a 20,000-vertex test with 16 memberships per vertex in Blender 5.1.2,
+this reduced median weight checking from 129 to 88 ms compared with
+iterating individual RNA elements. The previous BMesh read took 28 ms
+on the same low-topology fixture of independent quads.
+
+### Previous BMesh measurements
+
 The [profile command](INTEGRATION.md#reproduce-the-profiles) compares full
-weight columns with direct row comparison in the same native module. The
-default BMesh reader runs on a triangular grid of 100,000 vertices and
+weight columns with streamed comparison in the same native module.
+The following measurements predate direct transaction reads. The
+former BMesh reader ran on a triangular grid of 100,000 vertices and
 336,424 memberships. Each value is the median of six timed runs after a
 warm-up, alternating which path runs first. These Windows x64 measurements
 include reading the mesh and checking the plan.
@@ -29,10 +61,9 @@ bytes of sparse columns on this fixture, plus any Rust copy needed to
 check an edited or interrupted state. Recovery still needs one byte per
 planned destination to track write progress.
 
-These Python peaks exclude native allocations, including the temporary
-BMesh and the retained Rust edit. The [direct reader](MEMORY.md#choosing-a-reader)
-avoids copying topology during weight extraction. Both readers keep all
-transaction checks and graph update boundaries.
+These Python peaks exclude native allocations, including the former
+temporary BMesh and the retained Rust edit. All transaction checks and
+graph update boundaries remain in place.
 
 ## Authoring capture and verification
 
@@ -101,6 +132,9 @@ With batched writes enabled, median preview capture on the 100k grid fell
 from 197.9 to 147.6 ms on 4.5.9 and from 207.1 to 140.7 ms on 5.1.2.
 
 ## Batch measurements
+
+The historical results below predate direct transaction reads. The
+reader choice in the current probe applies to initial capture only.
 
 Run `--batch-profile` for one guarded source and three targets sharing a
 rig. Each grid has 50,000 vertices and varied weights. The test retains

@@ -121,6 +121,7 @@ def exercise():
         return write(target, *args)
 
     with (patch.object(baton, "_COPY_MIN_CORNERS", 0),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError),
           patch.object(baton, "_write", observed_write),
           patch.object(baton, "_copy_weights", side_effect=AssertionError)):
         assert baton._can_copy_weights(mesh) and baton._can_copy_weights(dependencies[0][0])

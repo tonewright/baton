@@ -117,7 +117,8 @@ def partial_write(mesh, original, adapter=probe.adapter):
     last = len(original) - 1
     mask = mesh.vertex_groups["mask"]
     mask.add((last,), 0.5, "REPLACE")
-    with patch.object(baton, "_write") as writer:
+    with (patch.object(baton, "_write") as writer,
+          patch.object(baton.bmesh, "new", side_effect=AssertionError)):
         try:
             adapter.apply(mesh, plan)
         except ValueError as exc:
@@ -145,7 +146,8 @@ def partial_write(mesh, original, adapter=probe.adapter):
                 raise RuntimeError("interrupted inside packed replacements")
         raise AssertionError("expected at least one packed column")
 
-    with patch.object(baton, "_write", interrupt):
+    with (patch.object(baton, "_write", interrupt),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError)):
         try:
             adapter.apply(mesh, plan)
         except ValueError as exc:
@@ -208,6 +210,7 @@ def interrupted_blocks(rig, adapter, refused):
 
         changed = []
         with (patch.object(baton, "_write_block", inject),
+              patch.object(baton.bmesh, "new", side_effect=AssertionError),
               patch.object(baton, "_columns", side_effect=AssertionError)):
             refused(code, method, mesh, edit)
         assert calls >= 3

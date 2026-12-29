@@ -152,17 +152,15 @@ def _copy_to_target(ob, target):
     return [g.name for g in target.vertex_groups] == [g.name for g in ob.vertex_groups]
 
 
-def _memberships(mesh, low_memory, pack, *, original=None, check=None):
-    if low_memory:
-        if check is not None:
-            return check(mesh.vertices, None, False)
+def _memberships(mesh, low_memory, pack, *, original=None):
+    # Includes public captures requested by callbacks during a transaction.
+    if low_memory or hasattr(threading.main_thread(), _BUSY):
         return _columns(mesh.vertices, pack=pack)
     # BMDeformVert.items reads each variable-length row in C. Never write the
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
     try:
-        copied = (check is None and original is not None
-                  and _can_copy_weights(original) and _copy_weights(bm, original))
+        copied = original is not None and _can_copy_weights(original) and _copy_weights(bm, original)
         if not copied:
             # A scratch integer skips shape keys while keeping a missing
             # deform layer detectable. use_shape_key=False alone does not.
@@ -172,8 +170,6 @@ def _memberships(mesh, low_memory, pack, *, original=None, check=None):
         if len(bm.verts) != len(mesh.vertices):
             raise ValueError("identity", "deform layer vertex count changed while reading mesh")
         layer = bm.verts.layers.deform.active
-        if check is not None:
-            return check(bm.verts, layer, layer is None)
         if copied and layer is None:
             # Never infer an empty source from a missing temporary layer.
             return _columns(mesh.vertices, pack=pack)
@@ -462,7 +458,7 @@ class Adapter:
         self._stream = self._pack is not None and hasattr(native.CheckedEdit, "_check_rows")
 
     def _read(self, ob, *, evaluated=False, writing=False, refresh=False, geometry_only=False):
-        return capture(ob, evaluated=evaluated, low_memory=self._low_memory,
+        return capture(ob, evaluated=evaluated, low_memory=self._low_memory or not refresh,
                        _writing=writing, _refresh=refresh, _pack=self._pack, _geometry_only=geometry_only)
 
     def _check(self, ob, plan, *, guard=False, after=False, prefix=None, journal=None):
@@ -472,7 +468,6 @@ class Adapter:
         if stream:
             if guard:
                 matches = plan._matches_structure(state)
-                check = plan._check_rows
             else:
                 # Intermediate writes always have the full palette. A group
                 # prefix has only the original weights, even during Revert.
@@ -484,19 +479,19 @@ class Adapter:
                 progress = None if journal is None else (
                     journal.runs, *(journal.partial or (0, b"", b"")))
 
-                def check(vertices, layer, empty):
-                    plan._check_rows(vertices, layer, empty, group_count, after, progress)
-
             try:
                 if matches:
-                    # Release geometry before allocating the transaction BMesh.
+                    # Check the live rows on the original mesh in this graph revision.
                     del state
-                    _memberships(ob.data, self._low_memory, self._pack, check=check)
+                    if guard:
+                        plan._check_rows(ob.data.vertices, None, False)
+                    else:
+                        plan._check_rows(ob.data.vertices, None, False, group_count, after, progress)
                     return ids
                 # Preserve the full validator's diagnostics on structural
                 # differences. A detected mismatch can never authorize a write.
-                state["offsets"], state["members"], state["weights"] = _memberships(
-                    ob.data, self._low_memory, self._pack)
+                state["offsets"], state["members"], state["weights"] = _columns(
+                    ob.data.vertices, pack=self._pack)
             except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
                 raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
 
@@ -513,7 +508,7 @@ class Adapter:
         return ids
 
     def capture(self, ob, *, evaluated=False, selection=False):
-        """Use the same membership reader as preflight, readback and rollback."""
+        """Capture an owned snapshot for inspection or planning."""
         if selection and evaluated:
             raise ValueError("evaluated", "capture selection on the original mesh")
         data = self._read(ob, evaluated=evaluated, refresh=True)

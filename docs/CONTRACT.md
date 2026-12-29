@@ -64,8 +64,8 @@ No weight pruning, normalization, storage limit or game rule is implied.
 `adapter.capture(mesh)` returns Python-owned columns and metadata. The
 default reader uses a temporary BMesh for memberships only. It checks the
 vertex count and indices and frees the BMesh before returning. To avoid a
-BMesh throughout the transaction, use one `baton.Adapter(native, low_memory=True)`
-for capture and writes. Both readers sort memberships by group and read
+BMesh during initial capture as well, use `baton.Adapter(native, low_memory=True)`.
+Both capture readers sort memberships by group and read
 topology from the requested mesh.
 
 For [eligible UI and background captures](MEMORY.md#sparse-weight-extraction)
@@ -114,13 +114,19 @@ This includes unchanged, locked and unmapped groups. Each sorted row must
 end at exactly the expected membership boundary. An explicit zero remains
 different from absence.
 
-The adapter always reads fresh rows. It never uses the vertex-copy operator
-inside a transaction. The default reader still builds a temporary BMesh
-with topology. The direct reader visits the original vertex collections.
-Neither builds full weight columns for matching checks. The first different
+All transaction reads use the original vertex collections. They never
+allocate a BMesh or run the vertex-copy operator. Matching checks skip
+full weight columns. The first different
 row fails the check. A structural mismatch can still materialize the full
 snapshot to diagnose invalid input and cannot become a successful check.
-Older native modules retain the full capture path.
+Older native modules retain the full capture path with direct row reads.
+
+The matching wheel uses the original row width only to choose a read
+method. When the original and live rows both have at least eight entries,
+the adapter reads group IDs and weights into separate arrays sized to
+the current row. It resets both arrays to invalid values before each use.
+Shorter rows use element iteration. Both paths sort and check the whole
+row, including explicit zeros. No memberships are reused between checks.
 
 ### Plan and apply
 

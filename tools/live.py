@@ -386,7 +386,8 @@ def transaction_rows():
         guard = adapter.guard(adapter.capture(source))
         guards = [(source, guard)]
         tip = mesh.vertex_groups["tip"]
-        with patch.object(baton, "_columns", side_effect=AssertionError):
+        with (patch.object(baton, "_columns", side_effect=AssertionError),
+              patch.object(baton.bmesh, "new", side_effect=AssertionError)):
             adapter.preflight(mesh, plan)
             tip.remove([3])  # Absent and explicit zero differ.
             refused("stale", adapter.preflight, mesh, plan)
@@ -408,6 +409,16 @@ def transaction_rows():
             with patch.object(baton, "_write", interrupt):
                 refused("rolled_back", adapter.apply, mesh, plan)
         assert weights(mesh) == original
+        # A structure mismatch still needs complete diagnostic columns.
+        with patch.object(baton.bmesh, "new", side_effect=AssertionError):
+            mesh.vertex_groups["mask"].lock_weight = True
+            refused("stale", adapter.preflight, mesh, plan)
+            mesh.vertex_groups["mask"].lock_weight = False
+            with patch.object(adapter, "_stream", False):
+                adapter.preflight(mesh, plan)
+                adapter.apply_many([(mesh, plan)], guards=guards)
+                adapter.revert_many([(mesh, plan)], guards=guards)
+        assert weights(mesh) == original
 
     # Exercise exact row boundaries and identity independently of Blender's
     # own constraints on corrupt group indices, duplicate entries and NaNs.
@@ -424,6 +435,62 @@ def transaction_rows():
         rows[-1].groups.append(Record(group=group, weight=weight))
         refused(code, guard._check_rows, rows, None, False)
         rows[-1].groups.pop()
+
+
+def wide_transaction_rows():
+    from types import SimpleNamespace as Record
+
+    mesh = fixture(rig, 4)
+    # Include two widths that collide in the bounded buffer cache. Keep
+    # adjacent equal rows to expose any leak from a short foreach_get.
+    for group in range(16):
+        extra = mesh.vertex_groups.new(name=f"mask{group}")
+        extra.add([0, 1, 2, 4, 5, 6, 8, 9], group / 16, "REPLACE")
+        if group < 8:
+            extra.add([3, 7, 11, 15], group / 16, "REPLACE")
+        extra.lock_weight = True
+    original = weights(mesh)
+    data = probe.adapter.capture(mesh)
+    guard = probe.adapter.guard(data)
+    plan = native.prepare(data)[0]
+    with patch.object(baton.bmesh, "new", side_effect=AssertionError):
+        write = baton._write
+
+        def partial(target, runs, journal):
+            if journal is None:
+                return write(target, runs, journal)
+            write(target, runs[:1], journal)
+            raise RuntimeError("interrupt a wide row")
+
+        with patch.object(baton, "_write", partial):
+            refused("rolled_back", probe.adapter.apply, mesh, plan)
+        assert weights(mesh) == original
+        probe.adapter.preflight(mesh, plan)
+        probe.adapter.apply(mesh, plan)
+        probe.adapter.preflight(mesh, plan, "revert")
+        probe.adapter.revert(mesh, plan)
+        extra.add([9], 0.875, "REPLACE")
+        refused("stale", probe.adapter.preflight, mesh, plan)
+        extra.remove([9])
+        refused("stale", probe.adapter.preflight, mesh, plan)
+        extra.add([9], 15 / 16, "REPLACE")
+    assert weights(mesh) == original
+
+    class Row(list):
+        skip = None
+
+        def foreach_get(self, field, out):
+            for i, g in enumerate(self):
+                if field != self.skip or i:
+                    out[i] = getattr(g, field)
+
+    rows = [Record(index=v.index, groups=Row(v.groups)) for v in mesh.data.vertices]
+    guard._check_rows(rows, None, False)
+    for field, code in (("group", "membership"), ("weight", "weight")):
+        rows[11].groups.skip = field
+        refused(code, guard._check_rows, rows, None, False)
+    rows[11].groups.skip = None
+    guard._check_rows(rows, None, False)
 
 
 def column_checks():
@@ -655,6 +722,7 @@ rest_edit()
 empty_columns()
 background_weights()
 transaction_rows()
+wide_transaction_rows()
 column_checks()
 capture_parity()
 triangle_capture()

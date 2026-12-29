@@ -116,6 +116,8 @@ Create `baton.Adapter(native)` or
 `baton.Adapter(native, low_memory=True)` once and use that instance for both
 `capture(mesh)` and `apply(mesh, edit)` on the main thread. Use the original
 mesh object in Object Mode. `capture(mesh, evaluated=True)` is for inspection.
+The low-memory option controls initial capture. Transactions always read
+the original vertex collections directly.
 See [the exact input requirements](CONTRACT.md#identity-and-space).
 
 ## Handle failures

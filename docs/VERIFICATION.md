@@ -51,11 +51,13 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   If a selection change interrupts Revert after group removal, recovery
   restores the groups and weights and leaves the selection alone. An
   independent lock change blocks that restoration.
-- **Transaction reads.** With full weight column construction disabled,
-  both readers must still check guards, reject changed masks and missing
+- **Transaction reads.** With temporary BMesh creation and full weight
+  column construction disabled, both adapter configurations must still
+  check guards, reject changed masks and missing
   zero weights, verify Apply and Revert and recover interrupted writes.
   The probe also tests out-of-order vertices, duplicate and invalid groups,
-  nonfinite weights and a missing deform layer.
+  nonfinite weights and a missing deform layer. Wide rows exercise
+  buffer reuse, width changes, short reads and interrupted writes.
 - **Distinct weights.** Both readers interrupt the first block before any
   other writes complete. They also interrupt each of the three passes in a
   later block during Apply and Revert. The probe checks every

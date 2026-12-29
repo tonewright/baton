@@ -90,11 +90,12 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
-During [transaction checks](docs/PERFORMANCE.md#transaction-weight-checks),
-Baton compares each vertex's weights directly with the plan. On a
-100,000-vertex triangle mesh, peak Python allocations during preflight
-fell from 11.8 to 3.0 MiB. Blender's native BMesh is separate. Use
-`low_memory=True` to avoid that allocation as well.
+[Transaction checks](docs/PERFORMANCE.md#transaction-weight-checks)
+read the original vertex groups without allocating a temporary BMesh.
+On a 100,000-vertex triangle mesh in Blender 5.1.2, added peak process
+commit during preflight fell from 79.1 MiB to at most 7.1 MiB. This
+trades speed for memory on sparse meshes. Median preflight on that
+fixture increased from 138 to 252 ms.
 
 For large meshes in Blender's UI or background mode, Baton can copy just
 the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)
@@ -116,7 +117,7 @@ Blender write calls from 186,426 to 17,960. Repeated weights already share a cal
 | 4.5.9 LTS | 1.25 s | 347 MiB |
 | 5.1.2 | 1.33 s | 440 MiB |
 
-[Three-run medians](docs/PERFORMANCE.md#batch-measurements) with the default BMesh reader,
+[Historical three-run medians](docs/PERFORMANCE.md#batch-measurements) with the previous BMesh reader,
 one guarded source and three targets of 50,000 vertices each. Apply includes validation,
 writes and readback. The memory measurement also covers Revert and an interrupted Apply.
 

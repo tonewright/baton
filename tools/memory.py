@@ -129,7 +129,7 @@ class MeasuredMesh:
 
 
 def forbid_copy(**kwargs):
-    raise AssertionError("low-memory capture requested a BMesh")
+    raise AssertionError("direct reader requested a BMesh")
 
 
 def sparse(rig, large, run):
@@ -211,7 +211,8 @@ def measure(rig, large, run):
         del snapshot
         report("prepared")
         start = perf_counter()
-        adapter.apply(ob, plan)
+        with patch.object(baton, "bmesh", SimpleNamespace(new=forbid_copy)):
+            adapter.apply(ob, plan)
         apply = perf_counter() - start
     end = report("applied")
     delta = (end.peak_pagefile - ready.private) / 2**20

@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Removed temporary BMeshes from transaction reads, including diagnostics
+  and recovery. Wide rows use bounded bulk reads. [Preflight uses less
+  memory but can take longer](docs/PERFORMANCE.md#transaction-weight-checks).
 - [Check transaction weights one vertex at a time](docs/PERFORMANCE.md#transaction-weight-checks)
   during preflight, readback and recovery. Guard checks and group changes
   use the same path. Public captures still return owned arrays.
