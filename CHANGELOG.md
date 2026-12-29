@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reject inconsistent native deform layer metadata. Use RNA when build
+  identifiers are incomplete. Keep failed read diagnostics through recovery.
 - [Read live deform rows in Rust](docs/INTEGRATION.md#native-deform-reader)
   for transaction checks on qualified Windows x64 Blender builds. Other
   builds keep streamed RNA checks. No change to the exchange format.

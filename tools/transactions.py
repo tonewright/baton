@@ -96,6 +96,44 @@ def failure(code, fn, *args, **kwargs):
     raise AssertionError(f"expected {code}")
 
 
+def reader_failures(adapter, fixture, rig, weights):
+    """Lose a live read at each verification boundary of a single write."""
+    assert adapter._reader is baton._Reader.LIVE
+    check = baton._Reader.check
+    # Checks are preflight, readback, journal and recovery readback.
+    # No read error can be hidden by retrying through another reader.
+    for failures, code, status, writes in (
+        ({1}, "capture", "untouched", 0),
+        ({2}, "rolled_back", "restored", 2),
+        ({2, 3}, "rollback_failed", "unknown", 1),
+        ({2, 4}, "rollback_failed", "unknown", 2),
+    ):
+        mesh = fixture(rig)
+        plan = native.prepare(adapter.capture(mesh))[0]
+        original = weights(mesh)
+        reads = 0
+
+        def inject(reader, data, edit, args):
+            nonlocal reads
+            reads += 1
+            if reads in failures:
+                raise ValueError("capture", "injected live read failure")
+            return check(reader, data, edit, args)
+
+        with (patch.object(baton._Reader, "check", inject),
+              patch.object(baton, "_columns", side_effect=AssertionError),
+              patch.object(baton.bmesh, "new", side_effect=AssertionError),
+              patch.object(baton, "_write", wraps=baton._write) as writer):
+            result = failure(code, adapter.apply, mesh, plan)
+        assert result.cause[0] == "capture" and result.statuses == (status,), result
+        assert writer.call_count == writes
+        assert (weights(mesh) == original) == (writes != 1)
+        if code == "rollback_failed":
+            assert result.recovery == ((0, *result.cause),), result
+        else:
+            assert not result.recovery
+
+
 def interrupt_at(method, plans, stop, *, guards=(), prefix=None):
     """Interrupt one target and verify the exact reverse order of recovery."""
     write = baton._write

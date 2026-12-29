@@ -103,11 +103,7 @@ impl<'a> ExpectedRows<'a> {
 
     // Called once per vertex in order. Only validated original offsets
     // index the plan. Exhaust each observed row, including empty rows.
-    pub(crate) fn matches(
-        &mut self,
-        vertex: usize,
-        mut observed: impl Iterator<Item = (i32, f32)>,
-    ) -> bool {
+    fn matches(&mut self, vertex: usize, mut observed: impl Iterator<Item = (i32, f32)>) -> bool {
         let old = self.old;
         let mut k = old.offsets[vertex] as usize;
         let end = old.offsets[vertex + 1] as usize;
@@ -143,6 +139,22 @@ impl<'a> ExpectedRows<'a> {
         observed.next().is_none()
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn check_row(
+        &mut self,
+        vertex: usize,
+        groups: usize,
+        row: &[(i32, f32)],
+    ) -> Result<()> {
+        if self.matches(vertex, row.iter().copied()) {
+            return Ok(());
+        }
+        // A match inherits validation from the plan. Diagnose a mismatch
+        // using exactly the observed row, never a later read.
+        crate::validate_row(vertex, groups, row.iter().copied())?;
+        Err(Edit::stale_weights())
+    }
+
     pub(crate) fn check(mut self, current: &Weights) -> Result<()> {
         if current.offsets.len() != self.len() + 1
             || current.offsets[0] != 0
@@ -171,8 +183,18 @@ impl<'a> ExpectedRows<'a> {
 
 impl Edit {
     #[cfg(feature = "python")]
-    pub(crate) fn original(&self) -> (&Snapshot, usize) {
-        (&self.before, self.original_groups)
+    pub(crate) fn snapshot(&self) -> &Snapshot {
+        &self.before
+    }
+
+    pub(crate) fn groups_at(&self, appended: usize) -> Result<&[Group]> {
+        if appended > self.additions().len() {
+            return Err(Error(
+                "stale",
+                "group order, mapping or locks changed, capture again".into(),
+            ));
+        }
+        Ok(&self.before.groups[..self.original_groups + appended])
     }
 
     pub(crate) fn rows(&self, after: bool) -> ExpectedRows<'_> {
@@ -299,7 +321,7 @@ impl Edit {
         Ok(())
     }
 
-    fn stale_weights() -> Error {
+    pub(crate) fn stale_weights() -> Error {
         Error(
             "stale",
             "memberships or weights changed, capture again".into(),
@@ -376,23 +398,8 @@ impl Edit {
 
     pub(crate) fn check_structure(&self, current: &Snapshot, appended: usize) -> Result<()> {
         let s = &self.before;
-        let field = if current.evaluated {
-            "evaluated mesh"
-        } else if current.ids != s.ids {
-            "scene, object, mesh or armature identity"
-        } else if current.binding != s.binding {
-            "armature binding"
-        } else if appended > self.additions().len()
-            || current.groups != s.groups[..self.original_groups + appended]
-        {
-            "group order, mapping or locks"
-        } else if current.bones != s.bones {
-            "rest bones"
-        } else if current.mesh_world != s.mesh_world
-            || current.rig_world != s.rig_world
-            || current.metres_per_unit != s.metres_per_unit
-        {
-            "transform or units"
+        let field = if let Some(field) = s.metadata_difference(current, self.groups_at(appended)?) {
+            field
         } else if current.positions != s.positions {
             "positions"
         } else if current.edges != s.edges

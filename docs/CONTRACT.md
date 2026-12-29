@@ -123,7 +123,10 @@ Older native modules retain the full capture path with direct row reads.
 
 On [two Windows x64 builds](INTEGRATION.md#native-deform-reader) the
 wheel reads the live deform layer using a [read-only bridge](../deform/src/lib.rs).
-It checks mesh identity, vertex count and the layer index and type.
+It checks mesh identity, vertex count, layer counts, the type map and
+the selected layer's type. The single deform layer must have an active
+offset of zero. The [Windows copy](../deform/src/memory.rs) rejects
+null, misaligned and overflowing ranges and requires an exact byte count.
 The bridge reads blocks of vertex descriptors and copies each nonempty
 row of group IDs and weights into reusable scratch. It sorts each row
 and uses the same comparison as the RNA reader. No Blender address is
@@ -132,7 +135,10 @@ never calls back into Python. A bad header, short copy, invalid row or
 failed comparison stops the check. A later successful read cannot clear
 an observed mismatch.
 
-Other builds and meshes without a deform layer use Blender RNA. This
+The [live reader](../src/python/rows.rs) consumes one expected-row cursor
+per check, including the write journal during recovery. Only an unavailable
+reader can switch to RNA, before consuming the first row. Other builds,
+incomplete build identification and a missing deform layer use RNA. This
 fallback also applies to older wheels with streamed checks. Full diagnostic
 reads use RNA on every host. The RNA reader in the matching wheel uses
 the original row width only to choose a read method. When both the

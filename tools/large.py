@@ -190,7 +190,7 @@ def interrupted_blocks(rig, adapter, refused):
             if blocks != (1 if first else 2):
                 return block(add, group, ids, values, journal)
             if first:
-                assert not journal.runs
+                assert not journal.has_writes()
 
             def write(vertices, value, mode):
                 nonlocal calls
@@ -245,39 +245,34 @@ def interrupted_blocks(rig, adapter, refused):
 def transaction_profile(mesh, edit, original):
     """Compare full columns, streamed RNA and the installed reader."""
     adapter = baton.Adapter(native)
-    assert adapter._stream
-    fast = adapter._mesh_rows and edit._check_mesh(mesh.data, len(mesh.vertex_groups), False, None)
-    readers = ["columns", "RNA"]
-    if fast:
-        readers.append("native")
-
-    def select(reader):
-        adapter._stream = reader != "columns"
-        adapter._mesh_rows = reader == "native"
+    assert adapter._reader is baton._Reader.LIVE
+    readers = [baton._Reader.COLUMNS, baton._Reader.RNA]
+    if edit._check_live(mesh.data, len(mesh.vertex_groups), False, None) == "native":
+        readers.append(baton._Reader.LIVE)
 
     def measure(name, run):
         samples = {reader: [] for reader in readers}
         for i in range(7):
             for reader in (readers if i % 2 else reversed(readers)):
-                select(reader)
+                adapter._reader = reader
                 start = perf_counter()
                 run()
                 if i:
                     samples[reader].append((perf_counter() - start) * 1000)
-        select(readers[-1])
-        print("Transaction", name, " / ".join(readers), "median ms",
+        adapter._reader = readers[-1]
+        print("Transaction", name, " / ".join(r.value for r in readers), "median ms",
               *(round(median(s), 2) for s in samples.values()), flush=True)
 
     measure("preflight", lambda: adapter.preflight(mesh, edit))
     for reader in readers:
-        select(reader)
+        adapter._reader = reader
         tracemalloc.start()
         try:
             adapter.preflight(mesh, edit)
             peak = tracemalloc.get_traced_memory()[1]
         finally:
             tracemalloc.stop()
-        print("Transaction preflight", reader, "traced peak bytes", peak, flush=True)
+        print("Transaction preflight", reader.value, "traced peak bytes", peak, flush=True)
     adapter.apply(mesh, edit)
     measure("edited", lambda: adapter.preflight(mesh, edit, "revert"))
     adapter.revert(mesh, edit)
@@ -290,7 +285,7 @@ def transaction_profile(mesh, edit, original):
         raise RuntimeError("interrupt for recovery profile")
 
     def recovery(step, completed):
-        assert not completed and step.written.runs
+        assert not completed and step.written.has_writes()
         measure("journal", lambda: step.check(after=step.undo, journal=step.written))
         restore(step, completed)
 

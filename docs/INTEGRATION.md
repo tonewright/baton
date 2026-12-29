@@ -137,12 +137,16 @@ build, verify the offsets and lengths in the SDNA of a file written by
 that build. Check the Mesh, ID, CustomData, CustomDataLayer, MDeformVert
 and MDeformWeight definitions and the RNA group accessor. Run the native
 and RNA parity checks, interrupted writes and UI checks on the new host.
-Unlisted builds automatically use the existing RNA reader.
+Unlisted builds and builds with incomplete identifying metadata use RNA.
 
-The current layouts follow Blender's
+The [layout checks](../deform/src/layout.rs) follow Blender's
 [4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesdna/DNA_meshdata_types.h)
 and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/makesdna/DNA_meshdata_types.h)
-deform arrays. The bridge uses Windows
+deform arrays. Blender resolves the active layer by adding an offset to
+the type map index in both
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/blenkernel/intern/customdata.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/blenkernel/intern/customdata.cc).
+The bridge uses Windows
 [ReadProcessMemory](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory)
 only on the current Blender process. Windows checks accessibility.
 The layout checks and synchronous main-thread contract are still required.

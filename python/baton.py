@@ -3,6 +3,7 @@
 # Adapted in December 2026 from stringwright's blender/skins.py for deform-layer and corner reads.
 """Embed beside the consumer's __init__.py. All RNA access is synchronous."""
 from array import array
+from enum import Enum
 from typing import NamedTuple
 import threading
 import weakref
@@ -291,16 +292,25 @@ _BUSY = '_baton_active_transaction'
 # Keep the normal journal compact. Copy partial vertex lists only on failure.
 class _Journal:
     def __init__(self, edit):
-        self.runs = []
-        self.partial = None
+        self._runs = []
+        self._partial = None
         # Older wheels can only verify completed replacements.
         self.can_split = callable(getattr(edit, "_check_partial", None))
 
+    def record(self, group, ids):
+        self._runs.append((group, ids))
+
+    def has_writes(self):
+        return bool(self._runs) or self._partial is not None
+
+    def progress(self):
+        return (self._runs, *(self._partial or (0, b"", b"")))
+
     def check(self, edit, state, undo):
-        if self.partial is None:
-            edit.check_progress(state, undo, self.runs)
+        if self._partial is None:
+            edit.check_progress(state, undo, self._runs)
         else:
-            edit._check_partial(state, undo, self.runs, *self.partial)
+            edit._check_partial(state, undo, *self.progress())
 
     def interrupt(self, group, stage, ids, count):
         # Stages 0, 1 and 2 write the base, middle and tail in order.
@@ -308,12 +318,12 @@ class _Journal:
         done = bytes(ids[:count])
         if stage == 0:
             if count:
-                self.partial = group, done, b""
+                self._partial = group, done, b""
         elif stage == 1:
-            self.partial = group, bytes(ids[count:]), done
+            self._partial = group, bytes(ids[count:]), done
         else:
-            self.runs.append((group, done))
-            self.partial = group, b"", bytes(ids[count:])
+            self.record(group, done)
+            self._partial = group, b"", bytes(ids[count:])
 
 
 # Bound sorting work and keep short blocks on the scalar path.
@@ -401,12 +411,12 @@ def _write(ob, runs, journal):
                         count += 1
             except BaseException:
                 if journal is not None and count:
-                    journal.runs.append((index, raw[:vertices.itemsize * count]))
+                    journal.record(index, raw[:vertices.itemsize * count])
                 raise
         else:
             group.add(vertices, value, "REPLACE")
         if journal is not None:
-            journal.runs.append((index, raw))
+            journal.record(index, raw)
 
 
 class Selection(NamedTuple):
@@ -442,6 +452,39 @@ def _check_selection(ob, evidence):
         evidence.check(ob)
 
 
+class _Reader(Enum):
+    """Choose one complete transaction check supported by the installed wheel."""
+    COLUMNS = "columns"
+    RNA = "RNA"
+    LIVE = "native"
+
+    @classmethod
+    def supported(cls, native):
+        checks = native.CheckedEdit, getattr(native, "ReadGuard", None)
+
+        def both_support(method):
+            return all(callable(getattr(check, method, None)) for check in checks)
+
+        if not callable(getattr(native, "_deform_columns", None)) or not both_support("_matches_structure"):
+            return cls.COLUMNS
+        if both_support("_check_live"):
+            return cls.LIVE
+        if both_support("_check_rows"):
+            return cls.RNA
+        return cls.COLUMNS
+
+    def check(self, mesh, plan, args):
+        if self is _Reader.LIVE:
+            # Rust owns reader selection and consumes the journal once.
+            # Any exception ends this check without a second read.
+            if plan._check_live(mesh, *args) not in ("native", "rna"):
+                raise ValueError("version", "unexpected live reader result")
+            return
+        if self is _Reader.RNA:
+            return plan._check_rows(mesh.vertices, None, False, *args)
+        raise AssertionError("column checks require an owned snapshot")
+
+
 class Adapter:
     """Bind the vendored script to one consumer's extension module."""
 
@@ -455,20 +498,17 @@ class Adapter:
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
         self._pack = getattr(native, "_deform_columns", None)
-        self._stream = self._pack is not None and hasattr(native.CheckedEdit, "_check_rows")
-        self._mesh_rows = hasattr(native.CheckedEdit, "_check_mesh")
-
-    def _read(self, ob, *, evaluated=False, writing=False, refresh=False, geometry_only=False):
-        return capture(ob, evaluated=evaluated, low_memory=self._low_memory or not refresh,
-                       _writing=writing, _refresh=refresh, _pack=self._pack, _geometry_only=geometry_only)
+        self._reader = _Reader.supported(native)
 
     def _check(self, ob, plan, *, guard=False, after=False, prefix=None, journal=None):
-        stream = self._stream
-        state = self._read(ob, writing=not guard, geometry_only=stream)
+        stream = self._reader is not _Reader.COLUMNS
+        state = capture(ob, low_memory=True, _writing=not guard, _refresh=False,
+                        _pack=self._pack, _geometry_only=stream)
         ids = state["ids"]
         if stream:
             if guard:
                 matches = plan._matches_structure(state)
+                args = ()
             else:
                 # Intermediate writes always have the full palette. A group
                 # prefix has only the original weights, even during Revert.
@@ -476,20 +516,13 @@ class Adapter:
                 if prefix is not None:
                     appended = prefix
                 matches = plan._matches_structure(state, appended)
-                group_count = len(state["groups"])
-                progress = None if journal is None else (
-                    journal.runs, *(journal.partial or (0, b"", b"")))
+                args = (len(state["groups"]), after, journal.progress() if journal is not None else None)
 
             try:
                 if matches:
                     # Check the live rows on the original mesh in this graph revision.
                     del state
-                    args = () if guard else (group_count, after, progress)
-                    mesh = ob.data
-                    # Only an explicit success can skip RNA. A failed native
-                    # read raises and must never be retried on changed data.
-                    if not self._mesh_rows or plan._check_mesh(mesh, *args) is not True:
-                        plan._check_rows(mesh.vertices, None, False, *args)
+                    self._reader.check(ob.data, plan, args)
                     return ids
                 # Preserve the full validator's diagnostics on structural
                 # differences. A detected mismatch can never authorize a write.
@@ -514,7 +547,7 @@ class Adapter:
         """Capture an owned snapshot for inspection or planning."""
         if selection and evaluated:
             raise ValueError("evaluated", "capture selection on the original mesh")
-        data = self._read(ob, evaluated=evaluated, refresh=True)
+        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory, _pack=self._pack)
         if selection:
             data["selection"] = _selection(ob)
         return data
@@ -760,7 +793,7 @@ class _Step:
         if self.phase == "groups" and self.undo:
             # Recreate the removed suffix before restoring its memberships.
             self.resize(True)
-        elif not completed and not self.written.runs and self.written.partial is None:
+        elif not completed and not self.written.has_writes():
             # The journal check proved the weights are still at entry.
             if self.names and not self.undo and self.count:
                 self.resize(False)

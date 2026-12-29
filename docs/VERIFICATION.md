@@ -63,8 +63,15 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   guard and edit checks to succeed against an independently captured
   RNA reference. It changes entries around a block boundary and at the
   last vertex, restores a zero in a different storage order and checks
-  both directions. An unknown build declines the fast path. The probe
-  rejects another mesh with identical contents and off-thread reads.
+  both directions. Unknown, incomplete and differently typed build metadata
+  must still pass matching rows through RNA and reject changed ones.
+  The probe rejects another mesh with identical contents, evaluated meshes,
+  excess group counts and off-thread reads.
+- **Reader failures.** The probe injects failures at preflight, readback,
+  journal validation and final verification. It checks the number of write
+  calls, the actual weights, the primary diagnostic, the recovery diagnostic
+  and the per-target status. A failed journal check must block the inverse.
+  A failed final check leaves the result unknown even if the weights match.
 - **Distinct weights.** Both readers interrupt the first block before any
   other writes complete. They also interrupt each of the three passes in a
   later block during Apply and Revert. The probe checks every

@@ -152,6 +152,30 @@ fn offsets(values: &[i32], end: usize, min_width: i32, field: &str) -> Result<()
 }
 
 impl Snapshot {
+    // Both owned and streamed comparisons must cover the same metadata.
+    // A group edit can expose any approved prefix of its final palette.
+    fn metadata_difference(&self, current: &Self, groups: &[Group]) -> Option<&'static str> {
+        let field = if current.evaluated != self.evaluated {
+            "evaluated mesh"
+        } else if current.ids != self.ids {
+            "scene, object, mesh or armature identity"
+        } else if current.binding != self.binding {
+            "armature binding"
+        } else if current.groups != groups {
+            "group order, mapping or locks"
+        } else if current.bones != self.bones {
+            "rest bones"
+        } else if current.mesh_world != self.mesh_world
+            || current.rig_world != self.rig_world
+            || current.metres_per_unit != self.metres_per_unit
+        {
+            "transform or units"
+        } else {
+            return None;
+        };
+        Some(field)
+    }
+
     /// Check identities, transforms, numeric ranges and cross-column references.
     /// Geometric quality and weight normalization belong to the consumer.
     pub fn validate(&self) -> Result<()> {
@@ -209,18 +233,12 @@ impl Snapshot {
         }
         offsets(&w.offsets, w.groups.len(), 0, "weights")?;
         for (v, span) in w.offsets.windows(2).enumerate() {
-            let mut last = -1;
-            for k in span[0] as usize..span[1] as usize {
-                let g = w.groups[k];
-                if g as usize >= self.groups.len() || g <= last {
-                    return Err(Error(
-                        "membership",
-                        format!("vertex {v} needs strictly increasing valid groups, got {g}"),
-                    ));
-                }
-                check_weight(v, g as usize, w.values[k])?;
-                last = g;
-            }
+            let range = span[0] as usize..span[1] as usize;
+            validate_row(
+                v,
+                self.groups.len(),
+                range.map(|k| (w.groups[k], w.values[k])),
+            )?;
         }
         Ok(())
     }
@@ -304,6 +322,21 @@ impl Snapshot {
             .map(|t| t.map(|c| self.corners[c as usize] as u32))
             .collect())
     }
+}
+
+fn validate_row(v: usize, groups: usize, row: impl Iterator<Item = (i32, f32)>) -> Result<()> {
+    let mut last = -1;
+    for (g, value) in row {
+        if g <= last || g as usize >= groups {
+            return Err(Error(
+                "membership",
+                format!("vertex {v} needs strictly increasing valid groups, got {g}"),
+            ));
+        }
+        check_weight(v, g as usize, value)?;
+        last = g;
+    }
+    Ok(())
 }
 
 fn check_weight(v: usize, g: usize, w: f32) -> Result<()> {

@@ -284,6 +284,7 @@ def empty_columns():
         keyed = probe.adapter.capture(bare)
     assert keyed["offsets"].tolist() == [0, 0]
     assert not len(keyed["members"]) and not len(keyed["weights"])
+    assert probe.adapter.guard(keyed)._check_live(bare.data) == "rna"
 
 
 def background_weights():
@@ -414,7 +415,7 @@ def transaction_rows():
             mesh.vertex_groups["mask"].lock_weight = True
             refused("stale", adapter.preflight, mesh, plan)
             mesh.vertex_groups["mask"].lock_weight = False
-            with patch.object(adapter, "_stream", False):
+            with patch.object(adapter, "_reader", baton._Reader.COLUMNS):
                 adapter.preflight(mesh, plan)
                 adapter.apply_many([(mesh, plan)], guards=guards)
                 adapter.revert_many([(mesh, plan)], guards=guards)
@@ -462,42 +463,50 @@ def native_transaction_rows():
         ((4, 5, 9), b"8bf95cbd38d1", b"2026-04-21", b"01:33:45"),
         ((5, 1, 2), b"ec6e62d40fa9", b"2026-05-19", b"01:37:34"),
     }
-    if not known or bpy.app.build_type != b"Release" or sys.platform != "win32":
-        adapter.preflight(mesh, plan)
-        return
-    assert adapter._mesh_rows
-    assert guard._check_mesh(mesh.data)
-    assert plan._check_mesh(mesh.data, len(mesh.vertex_groups), False, None)
+    qualified = known and bpy.app.build_type == b"Release" and sys.platform == "win32"
+    reader = "native" if qualified else "rna"
+    assert adapter._reader is baton._Reader.LIVE
+    assert guard._check_live(mesh.data) == reader
+    assert plan._check_live(mesh.data, len(mesh.vertex_groups), False, None) == reader
+    refused("membership", plan._check_live, mesh.data, len(mesh.vertex_groups) + 1, False, None)
     with patch.object(baton.threading, "current_thread", return_value=object()):
-        refused("thread", guard._check_mesh, mesh.data)
+        refused("thread", guard._check_live, mesh.data)
     duplicate = mesh.data.copy()
     try:
-        refused("capture", guard._check_mesh, duplicate)
+        refused("capture", guard._check_live, duplicate)
     finally:
         bpy.data.meshes.remove(duplicate)
-    # A build without a verified layout must decline before any address read.
-    app = SimpleNamespace(version=(5, 1, 2), build_hash=b"unknown", build_date=b"", build_time=b"")
-    with patch.dict(sys.modules, bpy=SimpleNamespace(app=app)):
-        assert guard._check_mesh(mesh.data) is False
+    evaluated = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get())
+    refused("capture", guard._check_live, evaluated.data)
+    # Unknown, incomplete and differently typed host metadata must still
+    # check every row through RNA. No Mesh type or address is available here.
+    props = {k: getattr(bpy.app, k) for k in ("version", "build_type", "build_date", "build_time", "build_hash")}
+    for fields in ({"version": (5, 2, 0)}, dict(props, build_hash="unknown"),
+                   dict(props, build_type=b"Debug"), dict(props, build_time=b"00:00:00")):
+        with patch.dict(sys.modules, bpy=SimpleNamespace(app=SimpleNamespace(**fields))):
+            assert guard._check_live(mesh.data) == "rna"
+            extra.remove([last])
+            refused("stale", guard._check_live, mesh.data)
+            extra.add([last], 15 / 16, "REPLACE")
     with (patch.object(baton.bmesh, "new", side_effect=AssertionError),
           patch.object(baton, "_columns", side_effect=AssertionError)):
         for i in (boundary - 1, boundary, last):
             extra.remove([i])
-            refused("stale", guard._check_mesh, mesh.data)
+            refused("stale", guard._check_live, mesh.data)
             extra.add([i], 15 / 16, "REPLACE")
-            assert guard._check_mesh(mesh.data)
+            assert guard._check_live(mesh.data) == reader
         # Reallocate membership storage, then restore in a different order.
         zero = mesh.vertex_groups["layer0"]
         zero.remove([last])
-        for use_native in (False, True):
-            with patch.object(adapter, "_mesh_rows", use_native):
+        for path in (baton._Reader.RNA, baton._Reader.LIVE):
+            with patch.object(adapter, "_reader", path):
                 refused("stale", adapter.preflight, mesh, plan)
         zero.add([last], 0., "REPLACE")
-        assert guard._check_mesh(mesh.data)
+        assert guard._check_live(mesh.data) == reader
         adapter.apply(mesh, plan)
-        assert plan._check_mesh(mesh.data, len(mesh.vertex_groups), True, None)
+        assert plan._check_live(mesh.data, len(mesh.vertex_groups), True, None) == reader
         adapter.revert(mesh, plan)
-        assert guard._check_mesh(mesh.data)
+        assert guard._check_live(mesh.data) == reader
     assert weights(mesh) == original
 
 
@@ -795,6 +804,7 @@ evaluated()
 recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
 transactions = runpy.run_path(str(Path(__file__).with_name("transactions.py")))
+transactions["reader_failures"](probe.adapter, fixture, rig, weights)
 other = transactions["foreign"](home)
 for low in (False, True):
     adapter = baton.Adapter(native, low_memory=low)
