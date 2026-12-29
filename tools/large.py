@@ -12,11 +12,13 @@ from bl_ext.user_default import baton_probe as probe
 from bl_ext.user_default.baton_probe import baton, native
 
 
-def grid(rig, width, height, levels):
+def grid(rig, width, height, levels, *, triangles=False):
     n = width * height
     data = bpy.data.meshes.new("Grid")
     points = [(i % width, i // width, 0) for i in range(n)]
     faces = [(i, i+1, i+width+1, i+width) for i in range(n-width) if (i+1) % width]
+    if triangles:
+        faces = [t for a, b, c, d in faces for t in ((a, b, c), (c, d, a))]
     data.from_pydata(points, [], faces)
     data.update()
     mesh = bpy.data.objects.new("Grid", data)
@@ -236,7 +238,40 @@ def interrupted_blocks(rig, adapter, refused):
     remove_grid(mesh)
 
 
+def authoring(rig):
+    """Time capture and matching checks independently on already split faces."""
+    mesh, original = grid(rig, 400, 250, 131072, triangles=True)
+    adapter = probe.adapter
+    data = adapter.capture(mesh)
+    verify(data, original)
+    mesh.data.calc_loop_triangles()
+    np.testing.assert_array_equal(data["triangles"], baton._read(mesh.data.loop_triangles, "loops", 3))
+    payload = sum(memoryview(v).nbytes for v in data.values() if hasattr(v, "itemsize"))
+    guard = adapter.guard(data)
+    edit = native.prepare(data)[0]
+    adapter.apply(mesh, edit)
+    result = adapter.capture(mesh)
+    verify(result, original[:, [2, 1, 0, 3]])
+    adapter.revert(mesh, edit)
+    guard.check(adapter.capture(mesh))
+    stages = {"capture": lambda: adapter.capture(mesh), "guard": lambda: guard.check(data),
+              "before": lambda: edit.check(data, False), "after": lambda: edit.check(result, True)}
+    timings = {}
+    for name, run in stages.items():
+        run()
+        samples = []
+        for _ in range(7):
+            start = perf_counter()
+            run()
+            samples.append(perf_counter() - start)
+        timings[name] = round(median(samples) * 1000, 3)
+    print("Triangle mesh", len(original), "vertices, numeric bytes", payload,
+          "median ms", timings, flush=True)
+    remove_grid(mesh)
+
+
 def profile(rig):
+    authoring(rig)
     # Compare one change at a time. Each configuration sees both directions.
     with patch.object(native, "_deform_columns", None):
         fallback = baton.Adapter(native)

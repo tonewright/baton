@@ -36,13 +36,23 @@ def _read(rows, field, width=1, dtype=np.intc):
     return data if width == 1 else data.reshape(-1, width)
 
 
-def _indices(mesh, name, domain, kind, rows, field, width):
+def _attribute(mesh, name, domain, kind, rows, field, width, dtype=np.intc):
     # The built-in attribute storage supports a direct bulk copy on both hosts.
     attr = mesh.attributes.get(name)
     if (attr is not None and attr.domain == domain and attr.data_type == kind
             and len(attr.data) == len(rows)):
-        return _read(attr.data, "value", width)
-    return _read(rows, field, width)
+        return _read(attr.data, "vector" if kind == "FLOAT_VECTOR" else "value", width, dtype)
+    return _read(rows, field, width, dtype)
+
+
+def _triangles(mesh, faces):
+    # A triangular face has exactly one loop triple in its original winding.
+    # Check every span, including the last, before bypassing tessellation.
+    if (len(mesh.loops) == 3 * (len(faces) - 1) and faces[0] == 0
+            and np.all(np.diff(faces) == 3)):
+        return np.arange(len(mesh.loops), dtype=np.intc).reshape(-1, 3)
+    mesh.calc_loop_triangles()
+    return _read(mesh.loop_triangles, "loops", 3)
 
 
 def _columns(vertices, layer=None, pack=None):
@@ -148,7 +158,6 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack):
         if group.index != len(groups):
             raise ValueError("identity", f"unexpected group index for {group.name}")
         groups.append((group.name, palette.get(group.name), group.lock_weight))
-    mesh.calc_loop_triangles()
     faces = np.empty(len(mesh.polygons) + 1, dtype=np.intc)
     if len(mesh.polygons):
         mesh.polygons.foreach_get("loop_start", faces[:-1])
@@ -157,11 +166,11 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack):
     return dict(contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated, metres_per_unit=scale,
                 mesh_world=_matrix(source.matrix_world), rig_world=_matrix(rig.matrix_world),
                 bones=bones, groups=groups,
-                positions=_read(mesh.vertices, "co", 3, np.float32),
-                edges=_indices(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2),
+                positions=_attribute(mesh, "position", "POINT", "FLOAT_VECTOR", mesh.vertices, "co", 3, np.float32),
+                edges=_attribute(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2),
                 face_offsets=faces,
-                corners=_indices(mesh, ".corner_vert", "CORNER", "INT", mesh.loops, "vertex_index", 1),
-                triangles=_read(mesh.loop_triangles, "loops", 3),
+                corners=_attribute(mesh, ".corner_vert", "CORNER", "INT", mesh.loops, "vertex_index", 1),
+                triangles=_triangles(mesh, faces),
                 offsets=offsets, members=members, weights=weights)
 
 

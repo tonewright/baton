@@ -90,6 +90,10 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
+On an [already triangulated 100k-vertex mesh](docs/PERFORMANCE.md#authoring-capture-and-verification),
+matching guard checks use at most 64 KiB of numeric scratch. On Blender 5.1.2
+the median check fell from 18.0 to 7.0 ms and capture from 205.8 to 186.7 ms.
+
 Use `adapter.capture(mesh)` to pack group memberships in Rust. Apply and Revert
 [batch distinct weights](docs/CONTRACT.md#writing-distinct-values) while preserving exact f32 values.
 On the [100,000-vertex test mesh](docs/PERFORMANCE.md#single-mesh-measurements) this reduced

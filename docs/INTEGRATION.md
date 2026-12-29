@@ -148,7 +148,8 @@ python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
 
-`--profile` compares Python and native membership packing, then scalar
+`--profile` times [triangle capture and matching checks](PERFORMANCE.md#authoring-capture-and-verification),
+then compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.

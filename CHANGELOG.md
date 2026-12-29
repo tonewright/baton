@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- Read positions from the built-in point attribute and construct corner
+  triples directly when every face is triangular. Mixed meshes still use
+  Blender's tessellation.
+- Compare matching guard and edit snapshots in bounded blocks. Readback
+  also retains the observed sparse weights while merging the planned changes.
+  Exchange 1 and the public API are unchanged.
+
 ## 0.2.2 — 2026-12-28
 
 - Reduced peak memory on meshes with shape keys. The default reader skips

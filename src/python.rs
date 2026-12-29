@@ -4,7 +4,7 @@ use pyo3::IntoPyObjectExt;
 use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
-use pyo3::types::PyBytes;
+use pyo3::types::{PyBytes, PyMemoryView, PySlice};
 
 /// Convert an exchange error to Python's `ValueError(code, detail)`.
 pub fn diagnostic(Error(code, detail): Error) -> PyErr {
@@ -22,7 +22,16 @@ fn buffer<T: Element>(
     format: u8,
     width: usize,
 ) -> PyResult<PyBuffer<T>> {
-    let b = PyBuffer::<T>::get(&field(data, key)?).map_err(|e| {
+    checked_buffer(&field(data, key)?, key, format, width)
+}
+
+fn checked_buffer<T: Element>(
+    value: &Bound<'_, PyAny>,
+    key: &str,
+    format: u8,
+    width: usize,
+) -> PyResult<PyBuffer<T>> {
+    let b = PyBuffer::<T>::get(value).map_err(|e| {
         diagnostic(Error(
             "dtype",
             format!(
@@ -84,6 +93,26 @@ type GroupRow = (String, Option<usize>, bool);
 /// Copy under the GIL, releasing every buffer export before returning.
 /// Call [`Snapshot::validate`] before consuming any indices.
 pub fn copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
+    let mut s = metadata(data)?;
+    s.positions = table(data, "positions", b'f')?;
+    s.edges = table(data, "edges", b'i')?;
+    s.face_offsets = column(data, "face_offsets", b'i')?;
+    s.corners = column(data, "corners", b'i')?;
+    s.triangles = table(data, "triangles", b'i')?;
+    s.weights = copy_weights(data)?;
+    Ok(s)
+}
+
+fn copy_weights(data: &Bound<'_, PyAny>) -> PyResult<Weights> {
+    Ok(Weights {
+        offsets: column(data, "offsets", b'i')?,
+        groups: column(data, "members", b'i')?,
+        values: column(data, "weights", b'f')?,
+    })
+}
+
+// Numeric columns are filled by copy or compared one at a time during verification.
+fn metadata(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
     macro_rules! read {
         ($name:literal,$t:ty) => {
             field(data, $name)?
@@ -118,17 +147,89 @@ pub fn copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
             .into_iter()
             .map(|(name, bone, locked)| Group { name, bone, locked })
             .collect(),
-        positions: table(data, "positions", b'f')?,
-        edges: table(data, "edges", b'i')?,
-        face_offsets: column(data, "face_offsets", b'i')?,
-        corners: column(data, "corners", b'i')?,
-        triangles: table(data, "triangles", b'i')?,
+        positions: vec![],
+        edges: vec![],
+        face_offsets: vec![],
+        corners: vec![],
+        triangles: vec![],
         weights: Weights {
-            offsets: column(data, "offsets", b'i')?,
-            groups: column(data, "members", b'i')?,
-            values: column(data, "weights", b'f')?,
+            offsets: vec![],
+            groups: vec![],
+            values: vec![],
         },
     })
+}
+
+fn same<T: Element + PartialEq + Default>(
+    data: &Bound<'_, PyAny>,
+    name: &str,
+    format: u8,
+    width: usize,
+    expected: &[T],
+) -> PyResult<bool> {
+    let py = data.py();
+    let view = PyMemoryView::from(&field(data, name)?)
+        .map_err(|e| diagnostic(Error("dtype", format!("{name}: {e}"))))?;
+    let b = checked_buffer::<T>(&view, name, format, width)?;
+    if b.item_count() != expected.len() {
+        return Ok(false);
+    }
+    // Slice only on row boundaries. The view pins the validated export,
+    // and safe PyO3 copies keep mutable Python storage out of Rust slices.
+    let rows = COLUMN_BUFFER_WORDS / width;
+    if b.shape()[0] <= rows {
+        return Ok(b
+            .to_vec(py)
+            .map_err(|e| diagnostic(Error("copy", format!("{name}: {e}"))))?
+            == expected);
+    }
+    let mut scratch = vec![T::default(); rows * width];
+    for (i, chunk) in expected.chunks(rows * width).enumerate() {
+        let start = (i * rows) as isize;
+        let part = view.get_item(PySlice::new(py, start, start + rows as isize, 1))?;
+        let values = &mut scratch[..chunk.len()];
+        PyBuffer::<T>::get(&part)?
+            .copy_to_slice(py, values)
+            .map_err(|e| diagnostic(Error("copy", format!("{name}: {e}"))))?;
+        if values != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+// A complete match inherits the validation of the owned snapshot and plan.
+// On differences use the full validator for the original field diagnostics.
+// No live buffer escapes this call or crosses a GIL release.
+fn matches_snapshot(
+    data: &Bound<'_, PyAny>,
+    s: &Snapshot,
+    groups: &[Group],
+    result: Option<&Edit>,
+) -> PyResult<bool> {
+    let m = metadata(data)?;
+    if m.ids != s.ids
+        || m.binding != s.binding
+        || m.evaluated != s.evaluated
+        || m.metres_per_unit != s.metres_per_unit
+        || m.mesh_world != s.mesh_world
+        || m.rig_world != s.rig_world
+        || m.bones != s.bones
+        || m.groups != groups
+        || !same(data, "positions", b'f', 3, s.positions.as_flattened())?
+        || !same(data, "edges", b'i', 2, s.edges.as_flattened())?
+        || !same(data, "face_offsets", b'i', 1, &s.face_offsets)?
+        || !same(data, "corners", b'i', 1, &s.corners)?
+        || !same(data, "triangles", b'i', 3, s.triangles.as_flattened())?
+    {
+        return Ok(false);
+    }
+    if let Some(edit) = result {
+        return Ok(edit.check_result_weights(&copy_weights(data)?).is_ok());
+    }
+    Ok(same(data, "offsets", b'i', 1, &s.weights.offsets)?
+        && same(data, "members", b'i', 1, &s.weights.groups)?
+        && same(data, "weights", b'f', 1, &s.weights.values)?)
 }
 
 type Batch = (usize, Option<f32>, Py<PyBytes>);
@@ -222,7 +323,8 @@ fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
 #[pymethods]
 impl ReadGuard {
     fn check(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        if self.0 != validated_copy(data)? {
+        if !matches_snapshot(data, &self.0, &self.0.groups, None)? {
+            validated_copy(data)?;
             return Err(diagnostic(Error(
                 "stale",
                 "source changed, repeat review".into(),
@@ -301,11 +403,24 @@ impl CheckedEdit {
     }
 
     fn check(&self, data: &Bound<'_, PyAny>, after: bool) -> PyResult<()> {
+        let (s, original) = self.0.original();
+        let groups = if after {
+            &s.groups[..]
+        } else {
+            &s.groups[..original]
+        };
+        if matches_snapshot(data, s, groups, after.then_some(&self.0))? {
+            return Ok(());
+        }
         let current = copy(data)?;
         data.py()
             .detach(move || {
                 current.validate()?;
-                self.0.check(&current, after)
+                self.0.check(&current, after)?;
+                Err(Error(
+                    "stale",
+                    "snapshot changed during verification".into(),
+                ))
             })
             .map_err(diagnostic)
     }

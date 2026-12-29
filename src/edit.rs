@@ -74,6 +74,16 @@ pub struct Edit {
 }
 
 impl Edit {
+    #[cfg(feature = "python")]
+    pub(crate) fn original(&self) -> (&Snapshot, usize) {
+        (&self.before, self.original_groups)
+    }
+
+    #[cfg(feature = "python")]
+    pub(crate) fn check_result_weights(&self, current: &Weights) -> Result<()> {
+        self.check_weights(current, |_, c| c.after)
+    }
+
     /// Validate the original and bind changes to its exact state.
     /// Rejects evaluated data, duplicate destinations, invalid indices or weights,
     /// and changes to locked or unmapped groups.

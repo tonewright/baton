@@ -1,5 +1,35 @@
 # Performance
 
+## Authoring capture and verification
+
+The [profile command](INTEGRATION.md#reproduce-the-profiles) includes a
+100,000-vertex grid with 198,702 triangular faces and 336,424 memberships.
+The probe checks corner triples against Blender, compares both weight states
+with a dense reference and rechecks the original after Revert.
+
+These are elapsed milliseconds on Windows x64, **v0.2.2 → updated**.
+Both native modules and their adapters ran in one process per Blender
+version. Each stage had one warm-up and 12 timed pairs, alternating which
+build ran first. The table shows medians. System load varied.
+
+| Blender | Capture | Guard check | Check original | Check edited |
+| --- | ---: | ---: | ---: | ---: |
+| 4.5.9 | 174.0 → 149.4 | 16.9 → 6.0 | 15.0 → 5.2 | 16.0 → 7.1 |
+| 5.1.2 | 205.8 → 186.7 | 18.0 → 7.0 | 17.9 → 7.1 | 16.2 → 8.0 |
+
+Capture includes the dependency graph refresh and default membership
+reader. The three checks time the native comparison on already captured
+data. They exclude capture, plan creation, Blender writes and file I/O.
+The standard profile reports each stage for the installed build alone.
+
+The numeric columns occupy 12,244,664 bytes. Previously, a matching check
+allocated a second Rust copy of all those columns. A guard or original-state
+check now needs at most 64 KiB of numeric scratch at once. The edited-state
+check also needs 3,091,396 bytes for the observed sparse rows after geometry
+comparison. These sizes exclude metadata, the retained plan, Python-owned
+columns, allocator overhead and Blender's temporary BMesh. See the
+[comparison contract](CONTRACT.md#capture-and-copy) for mismatch behavior.
+
 ## Single-mesh measurements
 
 The [packaged probe](INTEGRATION.md#reproduce-the-profiles) runs

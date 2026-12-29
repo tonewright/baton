@@ -68,6 +68,12 @@ BMesh throughout the transaction, use one `baton.Adapter(native, low_memory=True
 for capture and writes. Both readers sort memberships by group and read
 topology from the requested mesh.
 
+The adapter reads the built-in point attribute `position` when its type,
+domain and length match the vertex collection. Otherwise it reads vertex
+coordinates. When every face spans exactly three corners, triangle rows are
+consecutive triples of corner IDs in face order. All other meshes use
+Blender's loop triangles. Both paths return writable, owned columns.
+
 With the matching wheel, the adapter packs sparse rows in Rust on Blender's
 main thread. It sorts one vertex at a time and appends native-endian blocks
 to Python arrays. Temporary output buffers hold up to 64 KiB per column.
@@ -78,6 +84,16 @@ Keep the buffers stable during `baton::python::copy`, including against
 native writers outside the GIL. PyO3 copies every column and extracts owned
 metadata. Buffer exports end before the call returns. Move the owned snapshot
 into `py.detach`, call `validate()?` and run the operation there.
+
+Keep the dictionary and its buffers stable for the entire duration of
+guard and edit checks too. A successful comparison with a validated plan
+checks the metadata, numeric layouts and all values while holding the GIL.
+Geometry comparisons copy up to 64 KiB of whole rows at a time. Guards and
+checks against the original state also compare memberships this way.
+Checking the edited state copies the three sparse columns together for
+the merge with the planned changes. A mismatch triggers full validation
+for diagnostics and always fails, even if a subsequent read matches.
+Group mutation and partial-write recovery still use full owned copies.
 
 ### Plan and apply
 

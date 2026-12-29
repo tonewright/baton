@@ -118,6 +118,8 @@ def malformed():
     refused("edit_type", probe.adapter.apply, ob, object())
     refused("version", baton.Adapter, object())
     good = baton.capture(ob)
+    guard = probe.adapter.guard(good)
+    plan = native.prepare(good)[0]
     pos = good["positions"]
     for code, key, wrong in (
         ("contract", "contract", 99),
@@ -135,12 +137,57 @@ def malformed():
         ("ambiguous", "bones", good["bones"] * 2),
         ("mapping", "groups", [("mask", 0, False)]),
     ):
-        refused(code, native.prepare, dict(good, **{key: wrong}))
+        bad = dict(good, **{key: wrong})
+        refused(code, native.prepare, bad)
+        refused(code, guard.check, bad)
+        for after in (False, True):
+            refused(code, plan.check, bad, after)
     assert weights(ob) == before
 
 
 def prepare(mesh):
     return native.prepare(baton.capture(mesh))[0]
+
+
+def matching_checks():
+    # Cross the 64 KiB comparison boundary in a width-three table. Its last
+    # row sits in a short final block. Both readback directions must see it.
+    mesh = fixture(rig, 1500)
+    initial = probe.adapter.capture(mesh)
+    guard = probe.adapter.guard(initial)
+    plan = native.prepare(initial)[0]
+    probe.adapter.apply(mesh, plan)
+    result = probe.adapter.capture(mesh)
+    for data, after in ((initial, False), (result, True)):
+        plan.check(data, after)
+        for name in ("positions", "edges", "corners", "triangles", "weights"):
+            values = np.asarray(data[name]).reshape(-1)
+            saved = values[-2:].copy()
+            if name in ("edges", "triangles"):
+                values[-2:] = saved[::-1]
+            elif name == "weights":
+                values[-1] = 0.625
+            else:
+                values[-1] += 1 if name == "positions" else -2
+            refused("stale", plan.check, data, after)
+            if not after:
+                refused("stale", guard.check, data)
+            values[-2:] = saved
+        plan.check(data, after)
+    guard.check(initial)
+    # A diagnostic reread must never turn a detected difference into success.
+    class Changing(dict):
+        first = True
+
+        def __getitem__(self, key):
+            if key == "positions" and self.first:
+                self.first = False
+                return initial[key] + 1
+            return super().__getitem__(key)
+
+    refused("stale", guard.check, Changing(initial))
+    refused("stale", plan.check, Changing(initial), False)
+    probe.adapter.revert(mesh, plan)
 
 
 def packed_parity():
@@ -377,6 +424,38 @@ def capture_parity():
     assert key.data[2].co.z == 3 and tuple(uv.uv[0].vector) == (0.25, 0.75)
 
 
+def triangle_capture():
+    # Corner IDs differ from vertex IDs. Include opposite winding, a loose
+    # vertex and a nonzero shape key so evaluated positions differ from base.
+    data = bpy.data.meshes.new("Triangles")
+    data.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0), (0, 1, 0), (3, 0, 0)],
+                     [], [(2, 1, 0), (3, 0, 2)])
+    data.update()
+    mesh = linked(data)
+    mesh.modifiers.new("Skin", "ARMATURE").object = rig
+    for name in ("tip", "root"):
+        mesh.vertex_groups.new(name=name)
+    mesh.shape_key_add(name="Basis")
+    key = mesh.shape_key_add(name="Lift")
+    key.data[2].co.z = 1
+    key.value = 0.5
+    for evaluated in (False, True):
+        state = probe.adapter.capture(mesh, evaluated=evaluated)
+        source = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get()) if evaluated else mesh
+        current = source.data
+        current.calc_loop_triangles()
+        assert state["triangles"].tolist() == [list(t.loops) for t in current.loop_triangles]
+        assert state["positions"].tobytes() == baton._read(current.vertices, "co", 3, np.float32).tobytes()
+        assert state["positions"][2, 2] == (0.5 if evaluated else 0.)
+        native.inspect(state)
+    plan = prepare(mesh)
+    guard = probe.adapter.guard(probe.adapter.capture(mesh))
+    data.flip_normals()
+    changed = probe.adapter.capture(mesh)
+    refused("stale", guard.check, changed)
+    refused("stale", plan.check, changed, False)
+
+
 def evaluated():
     mesh = fixture(rig)
     same_size = baton.capture(mesh, evaluated=True)
@@ -480,12 +559,14 @@ def measure():
 
 
 malformed()
+matching_checks()
 packed_parity()
 stale()
 rest_edit()
 empty_columns()
 column_checks()
 capture_parity()
+triangle_capture()
 evaluated()
 recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
