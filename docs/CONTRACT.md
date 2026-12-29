@@ -114,9 +114,10 @@ full owned copies.
 ### Transaction reads
 
 With the matching native module, the adapter [checks the live mesh](PERFORMANCE.md#transaction-weight-checks)
-at each transaction boundary. It reads the metadata and face offsets,
-compares the other geometry columns one at a time and releases the geometry
-before reading weights. It checks every vertex in index order against the
+at each transaction boundary. It checks the current identities, binding,
+units, transforms, rest bones, palette and geometry. No successful check
+or Blender address carries over to another target or graph revision.
+It releases the geometry before reading weights. It checks every vertex in index order against the
 original, the planned result or the state allowed by the write journal.
 This includes unchanged, locked and unmapped groups. Each sorted row must
 end at exactly the expected membership boundary. An explicit zero remains
@@ -128,6 +129,22 @@ The first different row fails the check. A structural mismatch can still
 materialize the full snapshot to diagnose invalid input and cannot become
 a successful check.
 Older native modules retain the full capture path with direct row reads.
+
+On [qualified originals](INTEGRATION.md#live-geometry) the wheel compares
+positions, ordered edges, face starts, the final loop count and corner
+vertex IDs against the plan in blocks of at most 64 KiB. If every live
+face span matches a triangle, the expected loop triples must be exactly
+the consecutive corner IDs in winding order. Otherwise the reader also
+compares every loop triple from Blender's tessellation. Bone rest matrices
+come from a fresh bulk RNA read. The bridge transposes the storage order
+and widens f32 components to f64 for the same comparisons as the public
+snapshot. Names, parents, lengths, deform flags, group order, bone mapping
+and locks are read on every check. There are no tolerance or hash tests.
+
+The portable path compares one RNA geometry column at a time and reads
+individual bone matrices. An unavailable geometry reader can use this
+path independently of weight reader selection. An inconsistent address,
+failed copy or comparison error stops verification.
 
 On [two Windows x64 builds](INTEGRATION.md#native-deform-reader) the
 wheel reads the live deform layer using a [read-only bridge](../deform/src/lib.rs).

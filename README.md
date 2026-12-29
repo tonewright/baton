@@ -101,6 +101,10 @@ stayed below 9.4 MiB. Other builds use streamed RNA. In the
 [comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
 both paths reduced peak memory, but RNA took longer on guarded batches.
 
+On those same builds [live structure checks](docs/INTEGRATION.md#live-geometry)
+compare geometry in blocks of up to 64 KiB and read rest matrices in bulk.
+Every check rereads the current mesh and rig.
+
 When a dependency graph handler is installed, the default adapter can
 [capture sparse weights directly](docs/MEMORY.md#sparse-weight-extraction)
 on the same two Windows builds. Eligible captures need no temporary

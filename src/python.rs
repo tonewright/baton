@@ -129,6 +129,11 @@ impl ReadGuard {
         matches_structure(data, &self.0, &self.0.groups)
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn _matches_live_structure(&self, data: &Bound<'_, PyAny>) -> PyResult<bool> {
+        buffers::matches_live_structure(data, &self.0, &self.0.groups)
+    }
+
     fn _check_rows(
         &self,
         vertices: &Bound<'_, PyAny>,
@@ -225,6 +230,19 @@ impl CheckedEdit {
             return Ok(false);
         };
         matches_structure(data, self.0.snapshot(), groups)
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    fn _matches_live_structure(
+        &self,
+        data: &Bound<'_, PyAny>,
+        appended: Option<usize>,
+    ) -> PyResult<bool> {
+        let appended = appended.unwrap_or(self.0.additions().len());
+        let Ok(groups) = self.0.groups_at(appended) else {
+            return Ok(false);
+        };
+        buffers::matches_live_structure(data, self.0.snapshot(), groups)
     }
 
     fn _check_live(

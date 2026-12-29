@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Accelerated [live geometry and rig checks](docs/CONTRACT.md#transaction-reads)
+  on the two qualified Windows builds. Transactions compare geometry in
+  bounded blocks and read bone rest matrices in bulk. The public snapshot
+  format, graph update boundaries and weight checks are unchanged.
+
 - Added [guarded staging](docs/TRANSACTIONS.md#stage-several-edits-from-one-source)
   with `Adapter.check_guard`, guarded `preflight` and `preflight_many`.
   Native planners can share the validated donor through `ReadGuard::snapshot`.

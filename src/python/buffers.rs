@@ -87,7 +87,7 @@ type GroupRow = (String, Option<usize>, bool);
 /// Copy under the GIL, releasing every buffer export before returning.
 /// Call [`Snapshot::validate`] before consuming any indices.
 pub fn copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
-    let mut s = metadata(data)?;
+    let mut s = metadata(data, false)?;
     s.positions = table(data, "positions", b'f')?;
     s.edges = table(data, "edges", b'i')?;
     s.face_offsets = column(data, "face_offsets", b'i')?;
@@ -106,7 +106,7 @@ fn copy_weights(data: &Bound<'_, PyAny>) -> PyResult<Weights> {
 }
 
 // Numeric columns are filled by copy or compared one at a time during verification.
-fn metadata(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
+fn metadata(data: &Bound<'_, PyAny>, bulk_rest: bool) -> PyResult<Snapshot> {
     macro_rules! read {
         ($name:literal,$t:ty) => {
             field(data, $name)?
@@ -127,16 +127,40 @@ fn metadata(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
         metres_per_unit: read!("metres_per_unit", f64),
         mesh_world: read!("mesh_world", Matrix),
         rig_world: read!("rig_world", Matrix),
-        bones: read!("bones", Vec<BoneRow>)
-            .into_iter()
-            .map(|(name, parent, deform, rest, length)| Bone {
-                name,
-                parent,
-                deform,
-                rest,
-                length,
-            })
-            .collect(),
+        bones: if bulk_rest {
+            let headers = read!("bone_headers", Vec<(String, Option<usize>, bool, f64)>);
+            let matrices = table::<f32, 16>(data, "bone_rest", b'f')?;
+            if headers.len() != matrices.len() {
+                return Err(diagnostic(Error(
+                    "capture",
+                    "rest bone count changed".into(),
+                )));
+            }
+            headers
+                .into_iter()
+                .zip(matrices)
+                .map(|((name, parent, deform, length), m)| Bone {
+                    name,
+                    parent,
+                    deform,
+                    length,
+                    // Blender's bulk RNA property is column-major. Widen each
+                    // component exactly before comparing the Exchange 1 rows.
+                    rest: std::array::from_fn(|r| std::array::from_fn(|c| f64::from(m[c * 4 + r]))),
+                })
+                .collect()
+        } else {
+            read!("bones", Vec<BoneRow>)
+                .into_iter()
+                .map(|(name, parent, deform, rest, length)| Bone {
+                    name,
+                    parent,
+                    deform,
+                    rest,
+                    length,
+                })
+                .collect()
+        },
         groups: read!("groups", Vec<GroupRow>)
             .into_iter()
             .map(|(name, bone, locked)| Group { name, bone, locked })
@@ -217,7 +241,7 @@ pub(super) fn matches_structure(
     s: &Snapshot,
     groups: &[Group],
 ) -> PyResult<bool> {
-    let m = metadata(data)?;
+    let m = metadata(data, false)?;
     if s.metadata_difference(&m, groups).is_some()
         || !same(data, "positions", b'f', 3, s.positions.as_flattened())?
         || !same(data, "edges", b'i', 2, s.edges.as_flattened())?
@@ -228,6 +252,33 @@ pub(super) fn matches_structure(
         return Ok(false);
     }
     Ok(true)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+pub(super) fn matches_live_structure(
+    data: &Bound<'_, PyAny>,
+    s: &Snapshot,
+    groups: &[Group],
+) -> PyResult<bool> {
+    use baton_deform::{Geometry, matches_geometry};
+    super::rows::main_thread(data.py())?;
+    if field(data, "ids")?.extract::<[u64; 5]>()? != s.ids {
+        return Ok(false);
+    }
+    let geometry = Geometry {
+        positions: &s.positions,
+        edges: &s.edges,
+        face_offsets: &s.face_offsets,
+        corners: &s.corners,
+        triangles: &s.triangles,
+    };
+    match matches_geometry(&data.getattr("mesh")?, s.ids[2], geometry)? {
+        None => matches_structure(data, s, groups),
+        Some(false) => Ok(false),
+        Some(true) => Ok(s
+            .metadata_difference(&metadata(data, true)?, groups)
+            .is_none()),
+    }
 }
 
 pub(super) fn validated_copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {

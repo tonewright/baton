@@ -1,7 +1,9 @@
-//! Read original Blender deform rows synchronously on qualified Windows builds.
+//! Read original Blender geometry and deform rows on qualified Windows builds.
 #![cfg(all(windows, target_arch = "x86_64"))]
 #![deny(unsafe_code)]
 
+mod geometry;
+pub use geometry::{Geometry, matches_geometry};
 mod layout;
 // Only the checked Windows copy needs FFI.
 #[allow(unsafe_code)]
@@ -17,6 +19,7 @@ enum ReadError {
     Address,
     Copy,
     Identity,
+    Geometry,
     Layer,
 }
 
@@ -26,6 +29,7 @@ impl From<ReadError> for PyErr {
             ReadError::Address => "invalid or misaligned Blender storage",
             ReadError::Copy => "incomplete read of Blender storage",
             ReadError::Identity => "mesh identity or vertex count changed",
+            ReadError::Geometry => "inconsistent Blender geometry storage",
             ReadError::Layer => "inconsistent Blender deform layer",
         };
         PyValueError::new_err(("capture", detail))

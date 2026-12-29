@@ -217,23 +217,34 @@ def _original(ob, kind, *, check_layer=True):
 class _CheckData(dict):
     """Provide one geometry column at a time to the synchronous Rust check."""
 
-    def __init__(self, mesh, faces, **fields):
+    def __init__(self, mesh, rig_bones, **fields):
         super().__init__(fields)
         self.mesh = mesh
-        self.faces = faces
+        self.rig_bones = rig_bones
 
     def __missing__(self, key):
         mesh = self.mesh
+        if key == "bone_rest":
+            return _read(self.rig_bones, "matrix_local", 16, np.float32)
+        if key == "bones":
+            return [(name, parent, deform, _matrix(bone.matrix_local), length)
+                    for (name, parent, deform, length), bone in
+                    zip(self["bone_headers"], self.rig_bones, strict=True)]
         if key == "positions":
             return _attribute(mesh, "position", "POINT", "FLOAT_VECTOR", mesh.vertices, "co", 3, np.float32)
         if key == "edges":
             return _attribute(mesh, ".edge_verts", "EDGE", "INT32_2D", mesh.edges, "vertices", 2)
         if key == "face_offsets":
-            return self.faces
+            faces = np.empty(len(mesh.polygons) + 1, dtype=np.intc)
+            if len(mesh.polygons):
+                mesh.polygons.foreach_get("loop_start", faces[:-1])
+            faces[-1] = len(mesh.loops)
+            self[key] = faces
+            return faces
         if key == "corners":
             return _attribute(mesh, ".corner_vert", "CORNER", "INT", mesh.loops, "vertex_index", 1)
         if key == "triangles":
-            return _triangles(mesh, self.faces)
+            return _triangles(mesh, self["face_offsets"])
         raise KeyError(key)
 
 
@@ -267,33 +278,37 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only, c
     scale = scene.unit_settings.scale_length if scene.unit_settings.system != "NONE" else 1.0
 
     bones, palette = [], {}
-    for bone in rig.data.bones:
-        if bone.name in palette:
-            raise ValueError("ambiguous", f"duplicate bone {bone.name!r}")
+    rig_bones = rig.data.bones
+    for bone in rig_bones:
+        name, ancestor = bone.name, bone.parent
+        if name in palette:
+            raise ValueError("ambiguous", f"duplicate bone {name!r}")
         parent = None
-        if bone.parent:
-            parent = palette.get(bone.parent.name)
+        if ancestor:
+            parent = palette.get(ancestor.name)
             if parent is None:
-                raise ValueError("parent", f"missing earlier parent for {bone.name}")
-        palette[bone.name] = len(bones)
-        bones.append((bone.name, parent, bone.use_deform, _matrix(bone.matrix_local), bone.length))
+                raise ValueError("parent", f"missing earlier parent for {name}")
+        palette[name] = len(bones)
+        if geometry_only:
+            bones.append((name, parent, bone.use_deform, bone.length))
+        else:
+            bones.append((name, parent, bone.use_deform, _matrix(bone.matrix_local), bone.length))
 
     groups = []
     for group in source.vertex_groups:
         if group.index != len(groups):
             raise ValueError("identity", f"unexpected group index for {group.name}")
-        groups.append((group.name, palette.get(group.name), group.lock_weight))
-    faces = np.empty(len(mesh.polygons) + 1, dtype=np.intc)
-    if len(mesh.polygons):
-        mesh.polygons.foreach_get("loop_start", faces[:-1])
-    faces[-1] = len(mesh.loops)
-    data = _CheckData(mesh, faces, contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated,
+        name = group.name
+        groups.append((name, palette.get(name), group.lock_weight))
+    data = _CheckData(mesh, rig_bones, contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated,
                       metres_per_unit=scale, mesh_world=_matrix(source.matrix_world),
-                      rig_world=_matrix(rig.matrix_world), bones=bones, groups=groups)
+                      rig_world=_matrix(rig.matrix_world), groups=groups)
     if geometry_only:
+        data["bone_headers"] = bones
         return data
     # Public snapshots always own every column and never reference Blender.
-    return dict(data, positions=data["positions"], edges=data["edges"], face_offsets=faces, corners=data["corners"],
+    return dict(data, bones=bones, positions=data["positions"], edges=data["edges"],
+                face_offsets=data["face_offsets"], corners=data["corners"],
                 triangles=data["triangles"], offsets=offsets, members=members, weights=weights)
 
 
@@ -529,23 +544,24 @@ class Adapter:
                         _pack=self._pack, _geometry_only=stream)
         ids = state["ids"]
         if stream:
-            if guard:
-                matches = plan._matches_structure(state)
-                args = ()
-            else:
+            row_args = structure_args = ()
+            if not guard:
                 # Intermediate writes always have the full palette. A group
                 # prefix has only the original weights, even during Revert.
                 appended = None if after or journal is not None else 0
                 if prefix is not None:
                     appended = prefix
-                matches = plan._matches_structure(state, appended)
-                args = (len(state["groups"]), after, journal.progress() if journal is not None else None)
+                structure_args = (appended,)
+                row_args = (len(state["groups"]), after, journal.progress() if journal is not None else None)
 
             try:
-                if matches:
+                check = plan._matches_structure
+                if self._reader is _Reader.LIVE:
+                    check = getattr(plan, "_matches_live_structure", check)
+                if check(state, *structure_args):
                     # Check the live rows on the original mesh in this graph revision.
                     del state
-                    self._reader.check(ob.data, plan, args)
+                    self._reader.check(ob.data, plan, row_args)
                     return ids
                 # Preserve the full validator's diagnostics on structural
                 # differences. A detected mismatch can never authorize a write.

@@ -201,7 +201,7 @@ fn compare_rows(
     })
 }
 
-fn main_thread(py: Python<'_>) -> PyResult<()> {
+pub(super) fn main_thread(py: Python<'_>) -> PyResult<()> {
     let threading = py.import("threading")?;
     if !threading
         .call_method0("current_thread")?
@@ -209,7 +209,7 @@ fn main_thread(py: Python<'_>) -> PyResult<()> {
     {
         return Err(diagnostic(Error(
             "thread",
-            "read memberships on Blender's main thread".into(),
+            "read mesh data on Blender's main thread".into(),
         )));
     }
     Ok(())

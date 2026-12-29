@@ -292,6 +292,19 @@ def batch(adapter, fixture, rig, weights, other):
     assert adapter.revert_many(plans, guards=guards).statuses == ("restored",) * 3
     assert all(weights(m) == original for m in meshes)
 
+    def moved_source(ob, runs, journal):
+        write(ob, runs, journal)
+        if ob == meshes[0] and journal is not None:
+            source.data.vertices[0].co.z = 0.125
+
+    with patch.object(baton, "_write", moved_source):
+        r = failure("rolled_back", adapter.apply_many, plans, guards=guards)
+    assert r.cause[0] == "stale" and r.guard_index == 0
+    assert r.statuses == ("restored", "untouched", "untouched")
+    assert all(weights(m) == original for m in meshes)
+    assert source.data.vertices[0].co.z == 0.125
+    source.data.vertices[0].co.z = 0
+
     # A guard can fail before the next write or at the final batch check.
     for trigger, next_index in ((meshes[0], 1), (meshes[-1], None)):
         def late(ob, runs, journal):
@@ -564,10 +577,31 @@ def profile(rig, large, counters, case):
 
     if case == "batch-bmesh":
         # Keep the extra timing runs outside the process peak measurements.
+        compare_structure(*guards[0][:2])
         compare_staging(adapter, targets, guards)
         compare_writers(adapter, targets, guards)
         for mesh, original in inputs:
             large["verify"](adapter.capture(mesh), original)
+
+
+def compare_structure(source, guard):
+    """Include every live geometry and rig field but exclude weight reads."""
+    from statistics import median
+    from time import perf_counter
+
+    if not hasattr(guard, "_matches_live_structure"):
+        return
+    checks = {"columns": guard._matches_structure, "live": guard._matches_live_structure}
+    samples = {key: [] for key in checks}
+    for i in range(7):
+        for key in reversed(checks) if i % 2 else checks:
+            start = perf_counter()
+            state = baton.capture(source, _refresh=False, _geometry_only=True)
+            assert checks[key](state)
+            del state
+            if i:
+                samples[key].append((perf_counter() - start) * 1000)
+    print("Geometry and rig median ms", {k: round(median(v), 2) for k, v in samples.items()}, flush=True)
 
 
 def compare_staging(adapter, targets, guards):

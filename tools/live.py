@@ -99,6 +99,103 @@ def prepare(mesh):
     return native.prepare(baton.capture(mesh))[0]
 
 
+def live_structure():
+    """Compare the live path with the standard columns on the same revision."""
+    from types import SimpleNamespace
+
+    # One more quad than fits in a 64 KiB corner block.
+    mesh = fixture(rig, 4097)
+    adapter = probe.adapter
+    data = adapter.capture(mesh)
+    guard = adapter.guard(data)
+    plan = native.prepare(data)[0]
+
+    def current():
+        return baton.capture(mesh, _refresh=False, _geometry_only=True)
+
+    state = current()
+    assert guard._matches_structure(state) and plan._matches_structure(state, 0)
+    assert state["bones"] == data["bones"]
+    if not hasattr(guard, "_matches_live_structure"):
+        return
+    with patch.object(baton.threading, "current_thread", return_value=object()):
+        refused("thread", guard._matches_live_structure, state)
+    # A missing build qualification must use ordinary RNA even with a new wheel.
+    with patch.dict(sys.modules, bpy=SimpleNamespace(app=SimpleNamespace())):
+        state = current()
+        assert guard._matches_live_structure(state)
+        assert "face_offsets" in state
+
+    state = current()
+    assert guard._matches_live_structure(state) and plan._matches_live_structure(state, 0)
+    if "face_offsets" in state:
+        assert not qualified_host()
+        return
+    # An unmodified live read uses the bulk rest column and no geometry columns.
+    with (patch.object(baton, "_attribute", side_effect=AssertionError),
+          patch.object(baton, "_triangles", side_effect=AssertionError),
+          patch.object(baton, "_columns", side_effect=AssertionError)):
+        adapter.check_guard(mesh, guard)
+        adapter.preflight(mesh, plan)
+        # A bad matrix export must abort without retrying a different reader.
+        with patch.object(baton, "_read", return_value=np.empty((1, 16), np.float32)):
+            refused("capture", adapter.apply, mesh, plan)
+    np.testing.assert_array_equal(state["bone_rest"].reshape(-1, 4, 4).transpose(0, 2, 1),
+                                  [b[3] for b in data["bones"]])
+    # Test changes in the last block, including valid noncanonical triangles.
+    for key in ("positions", "edges", "corners", "triangles"):
+        column = data[key].copy()
+        if key in ("edges", "triangles"):
+            column[-1, -2:] = column[-1, -2:][::-1]
+        elif key == "positions":
+            column[-1, 0] = np.nextafter(column[-1, 0], np.float32(np.inf))
+        else:
+            column[-1] -= 1
+        different = adapter.guard(dict(data, **{key: column}))
+        assert not different._matches_structure(current())
+        assert not different._matches_live_structure(current())
+    # Same counts, but a triangle and a pentagon replace the last two quads.
+    offsets, tris = data["face_offsets"].copy(), data["triangles"].copy()
+    offsets[-2] -= 1
+    tris[-4:] = offsets[-3] + np.array([(0, 1, 2), (3, 4, 5), (3, 5, 6), (3, 6, 7)])
+    different = adapter.guard(dict(data, face_offsets=offsets, triangles=tris))
+    assert not different._matches_live_structure(current())
+    rest = state["bone_rest"]
+    rest[-1, 12] = np.nextafter(rest[-1, 12], np.float32(np.inf))
+    state["bone_rest"] = rest
+    assert not guard._matches_live_structure(state)
+    # Even a diagnostic reread matching the original cannot clear a mismatch.
+    read = baton._read
+    with patch.object(baton, "_read", lambda rows, field, *args:
+                      rest if field == "matrix_local" else read(rows, field, *args)):
+        refused("stale", adapter.preflight, mesh, plan)
+    state.mesh = ob.data
+    refused("capture", guard._matches_live_structure, state)
+    # The next check must reread the same live mesh and rig, with unchanged counts.
+    with patch.object(baton, "_write", side_effect=AssertionError):
+        mesh.data.vertices[-1].co.x += 1
+        refused("stale", adapter.apply, mesh, plan)
+        mesh.data.vertices[-1].co.x -= 1
+        rig.data.bones["helper"].use_deform = True
+        try:
+            refused("stale", adapter.check_guard, mesh, guard)
+        finally:
+            rig.data.bones["helper"].use_deform = False
+    adapter.preflight(mesh, plan)
+
+    # A roll edit changes only the rest basis, keeping hierarchy and lengths.
+    previous = bpy.context.view_layer.objects.active
+    other_rig = armature()
+    target = fixture(other_rig)
+    original = adapter.guard(adapter.capture(target))
+    bpy.ops.object.mode_set(mode="EDIT")
+    other_rig.data.edit_bones["tip"].roll += 0.125
+    bpy.ops.object.mode_set(mode="OBJECT")
+    bpy.context.view_layer.objects.active = previous
+    refused("stale", adapter.check_guard, target, original)
+    adapter.check_guard(target, adapter.guard(adapter.capture(target)))
+
+
 def matching_checks():
     # Cross the 64 KiB comparison boundary in a width-three table. Its last
     # row sits in a short final block. Both readback directions must see it.
@@ -533,6 +630,14 @@ def callback_capture(mesh, reference, qualified):
     expected.check(adapter.capture(mesh))
 
 
+def qualified_host():
+    known = (bpy.app.version, bpy.app.build_hash, bpy.app.build_date, bpy.app.build_time) in {
+        ((4, 5, 9), b"8bf95cbd38d1", b"2026-04-21", b"01:33:45"),
+        ((5, 1, 2), b"ec6e62d40fa9", b"2026-05-19", b"01:37:34"),
+    }
+    return known and bpy.app.build_type == b"Release" and sys.platform == "win32"
+
+
 def native_transaction_rows():
     from types import SimpleNamespace
 
@@ -554,11 +659,7 @@ def native_transaction_rows():
     # Independent reference reads use the original per-element RNA packer.
     reference = baton.capture(mesh, low_memory=True)
     guard.check(reference)
-    known = (bpy.app.version, bpy.app.build_hash, bpy.app.build_date, bpy.app.build_time) in {
-        ((4, 5, 9), b"8bf95cbd38d1", b"2026-04-21", b"01:33:45"),
-        ((5, 1, 2), b"ec6e62d40fa9", b"2026-05-19", b"01:37:34"),
-    }
-    qualified = known and bpy.app.build_type == b"Release" and sys.platform == "win32"
+    qualified = qualified_host()
     callback_capture(mesh, reference, qualified)
     reader = "native" if qualified else "rna"
     assert adapter._reader is baton._Reader.LIVE
@@ -777,7 +878,12 @@ def triangle_capture():
         native.inspect(state)
     plan = prepare(mesh)
     guard = probe.adapter.guard(probe.adapter.capture(mesh))
+    probe.adapter.check_guard(mesh, guard)
+    rotated = probe.adapter.capture(mesh)
+    rotated["triangles"][-1] = np.roll(rotated["triangles"][-1], 1)
+    refused("stale", probe.adapter.check_guard, mesh, probe.adapter.guard(rotated))
     data.flip_normals()
+    refused("stale", probe.adapter.preflight, mesh, plan)
     changed = probe.adapter.capture(mesh)
     refused("stale", guard.check, changed)
     refused("stale", plan.check, changed, False)
@@ -894,6 +1000,7 @@ empty_columns()
 background_weights()
 transaction_rows()
 native_transaction_rows()
+live_structure()
 wide_transaction_rows()
 column_checks()
 capture_parity()

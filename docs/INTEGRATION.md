@@ -169,6 +169,26 @@ only on the current Blender process. Windows checks accessibility.
 The layout checks and synchronous main-thread contract are still required.
 The bridge never writes through a Blender address.
 
+### Live geometry
+
+Ship the matching adapter and rebuilt wheel to enable
+[bounded geometry checks](CONTRACT.md#transaction-reads) during transactions.
+They use the same release allowlist as the deform reader. An older wheel,
+unknown build, runtime mesh or missing compatible built-in attribute uses
+the portable comparison. No additional handler or cache is required.
+
+The [geometry reader](../deform/src/geometry.rs) obtains live collection
+elements through RNA. Before qualifying another build, verify the polygon
+and loop triangle accessors in
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesrna/intern/rna_mesh.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/makesrna/intern/rna_mesh.cc)
+against that build. Check attribute array access in
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesrna/intern/rna_attribute.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/makesrna/intern/rna_attribute.cc)
+as well. Confirm element widths, domains, contiguous storage and bulk
+rest-matrix ordering with the live tests. The reader checks array lengths
+and endpoint spacing and uses a private scratch buffer per comparison.
+
 ## Handle failures
 
 For a Baton `ValueError(code, detail)`, branch on `exc.args[0]` and show
