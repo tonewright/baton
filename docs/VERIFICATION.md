@@ -77,6 +77,12 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   excess group counts, inconsistent geometry attribute lengths and
   off-thread reads. A simulated runtime mesh must use RNA and still
   detect a changed weight without access to a native address.
+- **Portable live checks.** With native qualification disabled, the probe
+  checks real RNA rows of widths 0, 1, 7, 8, 9 and 17. It tests growth
+  past the slice limit, missing and reordered explicit zeros, and a
+  one-ULP weight change. An edit adding an eighth entry must detect
+  an unexpected ninth before Revert. Triangle-only checks must reject reordered
+  loop triples while avoiding temporary tessellation data.
 - **Reader failures.** The probe injects failures at preflight, readback,
   journal validation and final verification. It checks the number of write
   calls, the actual weights, the primary diagnostic, the recovery diagnostic

@@ -142,8 +142,12 @@ snapshot. Names, parents, lengths, deform flags, group order, bone mapping
 and locks are read on every check. There are no tolerance or hash tests.
 
 The portable path compares one RNA geometry column at a time and reads
-individual bone matrices. An unavailable geometry reader can use this
-path independently of weight reader selection. An inconsistent address,
+individual bone matrices. It checks corners before retaining face offsets.
+When every live face span matches and has three corners, it compares
+the expected loop triples directly with consecutive corner IDs, avoiding
+a temporary triangle array. Explicit snapshot triples and tessellation
+for meshes containing quads or n-gons still compare in full. The portable
+geometry path is independent of weight reader selection. An inconsistent address,
 failed copy or comparison error stops verification.
 
 The adapter initializes bulk RNA buffers for geometry, rest matrices and
@@ -188,8 +192,13 @@ the original row width only to choose a read method. When both the
 original and live rows have at least eight entries,
 the adapter reads group IDs and weights into separate arrays sized to
 the current row. It resets both arrays to invalid values before each use.
-Shorter rows use element iteration. Both paths sort and check the whole
-row, including explicit zeros. No memberships are reused between checks.
+When checking the original state through Blender RNA, an expected row
+of zero to seven entries uses a fresh `groups[:8]`. An eighth entry always
+disproves a match, even if the live row is longer. This covers donor
+guards and checks of the original target. For planned results and partial
+writes, short rows still use full iteration because edits can change
+their length. Every accepted row matches in full after sorting by group,
+including explicit zeros. No memberships are reused between checks.
 
 ### Plan and apply
 

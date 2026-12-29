@@ -810,6 +810,75 @@ def native_transaction_rows():
     assert weights(mesh) == original
 
 
+def portable_transaction_rows():
+    """Force the real RNA collections through both sides of the short row limit."""
+    from types import SimpleNamespace
+
+    mesh = fixture(rig, 3)
+    widths = [0, 1, 7, 8, 9, 17]
+    for group in mesh.vertex_groups:
+        group.remove(list(range(len(widths))))
+    masks = [mesh.vertex_groups.new(name=f"mask{i}") for i in range(max(widths))]
+    for i, mask in enumerate(masks):
+        mask.add([v for v, width in enumerate(widths) if i < width], i / 32, "REPLACE")
+    adapter = probe.adapter
+    data = baton.capture(mesh, low_memory=True)
+    guard = adapter.guard(data)
+    plan = native.prepare(data)[0]
+    module = SimpleNamespace(app=SimpleNamespace(), types=bpy.types)
+    with (patch.dict(sys.modules, bpy=module),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError),
+          patch.object(baton, "_columns", side_effect=AssertionError)):
+        assert type(mesh.data.vertices) is bpy.types.bpy_prop_collection
+        assert guard._check_live(mesh.data) == "rna"
+        adapter.check_guard(mesh, guard)
+        adapter.preflight(mesh, plan)
+        # A clipped read must never accept the original prefix, even if
+        # every excess weight lies beyond the expected seven entries.
+        for mask in masks[7:]:
+            mask.add([2], 0., "REPLACE")
+            refused("stale", adapter.check_guard, mesh, guard)
+        refused("stale", adapter.preflight, mesh, plan)
+        for mask in masks[7:]:
+            mask.remove([2])
+        masks[0].remove([2])
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[0].add([2], 0., "REPLACE")
+        adapter.check_guard(mesh, guard)
+        masks[0].remove([1])
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[0].add([1], 0., "REPLACE")
+        masks[0].add([0], 0., "REPLACE")
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[0].remove([0])
+        masks[6].add([2], float(np.nextafter(np.float32(6 / 32), np.float32(1))), "REPLACE")
+        refused("stale", adapter.check_guard, mesh, guard)
+        masks[6].add([2], 6 / 32, "REPLACE")
+        adapter.check_guard(mesh, guard)
+
+    # The plan legitimately grows seven entries to eight. Limiting the
+    # result read to eight could hide a ninth entry and authorize Revert.
+    mesh.vertex_groups.remove(mesh.vertex_groups["tip"])
+    for group in list(mesh.vertex_groups)[-7:]:
+        group.add([0], 0.5, "REPLACE")
+    original = weights(mesh)
+    growth = native.append(adapter.capture(mesh), [(2, "tip")], True)
+    with (patch.dict(sys.modules, bpy=module),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError)):
+        adapter.apply(mesh, growth)
+        assert len(mesh.data.vertices[0].groups) == 8
+        adapter.revert(mesh, growth)
+        assert weights(mesh) == original
+        adapter.apply(mesh, growth)
+        mesh.vertex_groups["mask"].add([0], 0., "REPLACE")
+        # Check the row directly too, before a graph update can expire
+        # the separate receipt for the added group.
+        refused("stale", growth._check_live, mesh.data, len(mesh.vertex_groups), True, None)
+        with patch.object(baton, "_write", side_effect=AssertionError):
+            refused("stale", adapter.revert, mesh, growth)
+        assert len(mesh.data.vertices[0].groups) == 9
+
+
 def wide_transaction_rows():
     from types import SimpleNamespace as Record
 
@@ -954,6 +1023,8 @@ def capture_parity():
 
 
 def triangle_capture():
+    from types import SimpleNamespace
+
     # Corner IDs differ from vertex IDs. Include opposite winding, a loose
     # vertex and a nonzero shape key so evaluated positions differ from base.
     data = bpy.data.meshes.new("Triangles")
@@ -983,6 +1054,16 @@ def triangle_capture():
     rotated = probe.adapter.capture(mesh)
     rotated["triangles"][-1] = np.roll(rotated["triangles"][-1], 1)
     refused("stale", probe.adapter.check_guard, mesh, probe.adapter.guard(rotated))
+    with patch.dict(sys.modules, bpy=SimpleNamespace(app=SimpleNamespace(), types=bpy.types)):
+        with patch.object(baton, "_triangles", side_effect=AssertionError):
+            probe.adapter.check_guard(mesh, guard)
+            probe.adapter.preflight(mesh, plan)
+            state = baton.capture(mesh, _refresh=False, _geometry_only=True)
+            assert not probe.adapter.guard(rotated)._matches_live_structure(state)
+            state["triangles"] = rotated["triangles"]
+            assert not guard._matches_live_structure(state)
+        refused("stale", guard.check, rotated)
+        refused("stale", probe.adapter.check_guard, mesh, probe.adapter.guard(rotated))
     data.flip_normals()
     refused("stale", probe.adapter.preflight, mesh, plan)
     changed = probe.adapter.capture(mesh)
@@ -1103,6 +1184,7 @@ background_weights()
 transaction_rows()
 native_transaction_rows()
 live_structure()
+portable_transaction_rows()
 wide_transaction_rows()
 column_checks()
 capture_parity()

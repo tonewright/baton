@@ -248,30 +248,61 @@ pub(super) fn matches_structure(
     s: &Snapshot,
     groups: &[Group],
 ) -> PyResult<bool> {
+    matches_columns(data, s, groups, false)
+}
+
+fn matches_columns(
+    data: &Bound<'_, PyAny>,
+    s: &Snapshot,
+    groups: &[Group],
+    live: bool,
+) -> PyResult<bool> {
     let m = metadata(data, false)?;
     if s.metadata_difference(&m, groups).is_some()
         || !same(data, "positions", b'f', 3, s.positions.as_flattened())?
         || !same(data, "edges", b'i', 2, s.edges.as_flattened())?
-        || !same(data, "face_offsets", b'i', 1, &s.face_offsets)?
         || !same(data, "corners", b'i', 1, &s.corners)?
-        || !same(data, "triangles", b'i', 3, s.triangles.as_flattened())?
+        || !same(data, "face_offsets", b'i', 1, &s.face_offsets)?
     {
         return Ok(false);
     }
-    Ok(true)
+    // The adapter derives these triples from the live face spans. All
+    // offsets and corners just matched. Owned inputs still supply triples.
+    if live
+        && !data.contains("triangles")?
+        && s.face_offsets.windows(2).all(|span| span[1] - span[0] == 3)
+    {
+        return Ok(s
+            .triangles
+            .as_flattened()
+            .iter()
+            .copied()
+            .eq(0..s.corners.len() as i32));
+    }
+    same(data, "triangles", b'i', 3, s.triangles.as_flattened())
 }
 
-#[cfg(all(windows, target_arch = "x86_64"))]
 pub(super) fn matches_live_structure(
     data: &Bound<'_, PyAny>,
     s: &Snapshot,
     groups: &[Group],
 ) -> PyResult<bool> {
-    use baton_deform::{Geometry, matches_geometry};
     super::rows::main_thread(data.py())?;
     if field(data, "ids")?.extract::<[u64; 5]>()? != s.ids {
         return Ok(false);
     }
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if let Some(matches) = native_geometry(data, s)? {
+        return Ok(matches
+            && s.metadata_difference(&metadata(data, true)?, groups)
+                .is_none());
+    }
+    matches_columns(data, s, groups, true)
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+fn native_geometry(data: &Bound<'_, PyAny>, s: &Snapshot) -> PyResult<Option<bool>> {
+    use baton_deform::{Geometry, matches_geometry};
     let geometry = Geometry {
         positions: &s.positions,
         edges: &s.edges,
@@ -279,13 +310,7 @@ pub(super) fn matches_live_structure(
         corners: &s.corners,
         triangles: &s.triangles,
     };
-    match matches_geometry(&data.getattr("mesh")?, s.ids[2], geometry)? {
-        None => matches_structure(data, s, groups),
-        Some(false) => Ok(false),
-        Some(true) => Ok(s
-            .metadata_difference(&metadata(data, true)?, groups)
-            .is_none()),
-    }
+    matches_geometry(&data.getattr("mesh")?, s.ids[2], geometry)
 }
 
 pub(super) fn validated_copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {

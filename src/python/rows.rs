@@ -162,7 +162,18 @@ pub(super) fn check_live(
         baton_deform::Visit::Complete => return Ok("native"),
         baton_deform::Visit::Unavailable => {}
     }
-    compare_rows(&vertices, py.None().bind(py), &mut expected, group_count)?;
+    let slice = if expected.expects_original() {
+        short_row_slice(&vertices)?
+    } else {
+        None
+    };
+    compare_rows(
+        &vertices,
+        py.None().bind(py),
+        &mut expected,
+        group_count,
+        slice,
+    )?;
     Ok("rna")
 }
 
@@ -186,7 +197,7 @@ pub(super) fn check_rows(
         }
         return Ok(());
     }
-    compare_rows(vertices, layer, &mut expected, group_count)
+    compare_rows(vertices, layer, &mut expected, group_count, None)
 }
 
 fn compare_rows(
@@ -194,9 +205,13 @@ fn compare_rows(
     layer: &Bound<'_, PyAny>,
     expected: &mut ExpectedRows<'_>,
     group_count: usize,
+    slice: Option<Bound<'_, PyAny>>,
 ) -> PyResult<()> {
-    let offsets = expected.original_offsets();
-    visit_rows(vertices, layer, expected.len(), Some(offsets), |i, row| {
+    let hints = RowHints {
+        offsets: expected.original_offsets(),
+        short_slice: slice,
+    };
+    visit_rows(vertices, layer, expected.len(), Some(hints), |i, row| {
         expected.check_row(i, group_count, row).map_err(diagnostic)
     })
 }
@@ -235,6 +250,29 @@ fn check_count(n: usize) -> PyResult<usize> {
 const BULK_ROW_MIN: usize = 8;
 // Bound reuse across varying widths. A collision replaces scratch only.
 const ROW_BUFFER_SLOTS: usize = 8;
+
+struct RowHints<'a, 'py> {
+    offsets: &'a [i32],
+    short_slice: Option<Bound<'py, PyAny>>,
+}
+
+fn short_row_slice<'py>(vertices: &Bound<'py, PyAny>) -> PyResult<Option<Bound<'py, PyAny>>> {
+    let py = vertices.py();
+    let Some(types) = py.import("bpy")?.getattr_opt("types")? else {
+        return Ok(None);
+    };
+    let Some(collection) = types.getattr_opt("bpy_prop_collection")? else {
+        return Ok(None);
+    };
+    if !vertices.get_type().is(&collection) {
+        return Ok(None);
+    }
+    // Blender accepts [:stop] but rejects an explicit step, even one.
+    Ok(Some(
+        py.get_type::<pyo3::types::PySlice>()
+            .call1((BULK_ROW_MIN,))?,
+    ))
+}
 
 struct RowBuffer<'py, T: Element> {
     args: Bound<'py, PyTuple>,
@@ -307,7 +345,7 @@ fn visit_rows(
     vertices: &Bound<'_, PyAny>,
     layer: &Bound<'_, PyAny>,
     n: usize,
-    original_offsets: Option<&[i32]>,
+    hints: Option<RowHints<'_, '_>>,
     mut visit: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
 ) -> PyResult<()> {
     use pyo3::types::{PyList, PyString};
@@ -332,9 +370,24 @@ fn visit_rows(
         scratch.clear();
         if layer.is_none() {
             let row = v.getattr(&row_attr)?;
-            // Original widths are a performance hint only. Insertions,
-            // removals and external edits can all change the live length.
-            if original_offsets.is_some_and(|o| (o[i + 1] - o[i]) as usize >= BULK_ROW_MIN)
+            let read = |pair: &Bound<'_, PyAny>| -> PyResult<(i32, f32)> {
+                Ok((
+                    pair.getattr(&group)?.extract::<i32>()?,
+                    pair.getattr(&weight)?.extract::<f32>()?,
+                ))
+            };
+            let wide = hints
+                .as_ref()
+                .is_some_and(|h| (h.offsets[i + 1] - h.offsets[i]) as usize >= BULK_ROW_MIN);
+            // Only an original row of width < BULK_ROW_MIN can use this.
+            // The slice includes at least one extra slot, so an insertion
+            // always fails the exact row comparison even if the row grew huge.
+            if !wide && let Some(slice) = hints.as_ref().and_then(|h| h.short_slice.as_ref()) {
+                let values = row.get_item(slice)?;
+                for pair in values.cast::<PyList>()?.iter() {
+                    scratch.push(read(&pair)?);
+                }
+            } else if wide
                 && let len @ BULK_ROW_MIN.. = row.len()?
                 && let Some(get) = row.getattr_opt(&foreach)?
             {
@@ -346,11 +399,7 @@ fn visit_rows(
                 buffers.read(&get, &mut scratch)?;
             } else {
                 for pair in row.try_iter()? {
-                    let pair = pair?;
-                    scratch.push((
-                        pair.getattr(&group)?.extract::<i32>()?,
-                        pair.getattr(&weight)?.extract::<f32>()?,
-                    ));
+                    scratch.push(read(&pair?)?);
                 }
             }
         } else {

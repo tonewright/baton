@@ -83,6 +83,11 @@ impl<'a> ExpectedRows<'a> {
         &self.old.offsets
     }
 
+    #[cfg(feature = "python")]
+    pub(crate) fn expects_original(&self) -> bool {
+        self.changes.is_empty() && self.progress.is_none()
+    }
+
     // Called once per vertex in order. Only validated original offsets
     // index the plan. Exhaust each observed row, including empty rows.
     fn matches(&mut self, vertex: usize, mut observed: impl Iterator<Item = (i32, f32)>) -> bool {

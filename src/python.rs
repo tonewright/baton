@@ -129,7 +129,6 @@ impl ReadGuard {
         matches_structure(data, &self.0, &self.0.groups)
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     fn _matches_live_structure(&self, data: &Bound<'_, PyAny>) -> PyResult<bool> {
         buffers::matches_live_structure(data, &self.0, &self.0.groups)
     }
@@ -232,7 +231,6 @@ impl CheckedEdit {
         matches_structure(data, self.0.snapshot(), groups)
     }
 
-    #[cfg(all(windows, target_arch = "x86_64"))]
     fn _matches_live_structure(
         &self,
         data: &Bound<'_, PyAny>,

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Sped up repeated [RNA verification](docs/CONTRACT.md#transaction-reads)
+  of sparse donors. Short original rows use bounded collection slices.
+  Triangle-only meshes avoid a temporary array of loop triples during
+  portable live checks.
+
 - Hardened live reads against incomplete RNA columns and inconsistent
   geometry attribute lengths. Geometry and deform reads now share the same
   original-mesh checks, including runtime data and session identity.
