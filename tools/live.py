@@ -14,7 +14,9 @@ import numpy as np
 from bl_ext.user_default import baton_probe as probe
 from bl_ext.user_default.baton_probe import baton, native
 
-fixtures = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+events = runpy.run_path(str(Path(__file__).with_name("events.py")))
+emit, load = events["emit"], events["load"]
+fixtures = load("fixtures.py")
 home = fixtures["initialize"](background=True)
 linked, armature, fixture, weights = (fixtures[name] for name in ("linked", "armature", "fixture", "weights"))
 
@@ -72,7 +74,15 @@ def malformed():
     plan = native.prepare(good)[0]
     missing = good.copy()
     del missing["positions"]
-    refused("field", native.prepare, missing)
+    try:
+        native.prepare(missing)
+    except ValueError as exc:
+        issue = baton.diagnostic(exc)
+        assert issue == exc.args == ("field", "missing positions")
+        assert str(issue) == "[field] missing positions"
+        assert isinstance(exc.__cause__, KeyError)
+    else:
+        raise AssertionError("accepted missing positions")
     pos = good["positions"]
     for code, key, wrong in (
         ("contract", "contract", 99),
@@ -1168,9 +1178,9 @@ def measure():
         tracemalloc.stop()
     assert len(captured["positions"]) == 10000
     assert weights(mesh)[:4] == before
-    print("10k vertices, numeric bytes per capture", payload, "traced peak", peak,
-          "median ms (capture, conversion, transfer, checked apply)",
-          [round(statistics.median(col)*1000, 3) for col in zip(*samples)])
+    stages = ("capture", "conversion", "transfer", "apply")
+    emit("small_mesh", vertices=len(captured["positions"]), numeric_bytes=payload, traced_peak_bytes=peak,
+         median_ms={k: round(statistics.median(v)*1000, 3) for k, v in zip(stages, zip(*samples), strict=True)})
 
 
 malformed()
@@ -1192,7 +1202,8 @@ triangle_capture()
 evaluated()
 recovery(probe.adapter)
 recovery(baton.Adapter(native, low_memory=True))
-transactions = runpy.run_path(str(Path(__file__).with_name("transactions.py")))
+transactions = load("transactions.py")
+transactions["diagnostics"](probe.adapter, fixture, rig, weights)
 transactions["reader_failures"](probe.adapter, fixture, rig, weights)
 transactions["recovery_storage"](probe.adapter, fixture, rig, weights)
 other = transactions["foreign"](home)
@@ -1207,10 +1218,9 @@ for low in (False, True):
 # The structural tests installed Baton's receipt observer. Finish that
 # session so the following probes start with a clean background context.
 baton.clear_receipts()
-scripts = Path(__file__).parent
-large = runpy.run_path(str(scripts / "large.py"))
+large = load("large.py")
 if "--memory" in sys.argv:
-    memory = runpy.run_path(str(scripts / "memory.py"))
+    memory = load("memory.py")
     if sys.argv[-1].startswith("sparse-"):
         memory["sparse"](rig, large, sys.argv[-1])
     elif sys.argv[-1].startswith("batch-"):
@@ -1223,5 +1233,5 @@ else:
     measure()
 if "--profile" in sys.argv:
     large["profile"](rig)
-print("Baton live checks passed")
+emit("probe_passed", mode="background")
 (home / "passed").touch()

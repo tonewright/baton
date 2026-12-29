@@ -23,9 +23,48 @@ COORDINATED_EDITS = 1
 VERTEX_SELECTION = 1
 
 
+class Diagnostic(NamedTuple):
+    """One machine-readable code and a display message."""
+    code: str
+    detail: str
+
+    def __str__(self):
+        return f"[{self.code}] {self.detail}"
+
+
+class BatonError(ValueError):
+    """Adapter failure with the same two arguments as the native bridge."""
+
+    def __init__(self, code, detail):
+        self.diagnostic = Diagnostic(code, detail)
+        super().__init__(code, detail)
+
+    def __str__(self):
+        return str(self.diagnostic)
+
+
+def diagnostic(exc):
+    """Read adapter or wheel diagnostics without calling exception formatters."""
+    # Recovery can itself fail. Never invoke arbitrary __str__ or __repr__
+    # while restoring the remaining targets, even for an exception argument.
+    args = BaseException.args.__get__(exc)
+    if type(args) is not tuple:
+        return Diagnostic("transaction", "invalid exception arguments")
+    if issubclass(type(exc), ValueError) and len(args) == 2:
+        code, detail = args
+        if (type(code) is str and code != "ok" and code.isascii() and code.isidentifier()
+                and type(detail) is str and detail.strip()):
+            return Diagnostic(code, " ".join(detail.splitlines()))
+    if issubclass(type(exc), MemoryError):
+        return Diagnostic("memory", "insufficient memory")
+    if len(args) == 1 and type(args[0]) is str and args[0].strip():
+        return Diagnostic("transaction", " ".join(args[0].splitlines()))
+    return Diagnostic("transaction", "unexpected transaction failure")
+
+
 def _main():
     if threading.current_thread() is not threading.main_thread():
-        raise ValueError("thread", "run the Blender adapter on the main thread")
+        raise BatonError("thread", "run the Blender adapter on the main thread")
 
 
 def _matrix(value):
@@ -47,7 +86,7 @@ def _read_into(rows, field, data):
     else:
         invalid = data.min() < 0
     if invalid:
-        raise ValueError("capture", f"incomplete or invalid RNA column {field}")
+        raise BatonError("capture", f"incomplete or invalid RNA column {field}")
 
 
 def _read(rows, field, width=1, dtype=np.intc):
@@ -63,7 +102,7 @@ def _attribute(mesh, name, domain, kind, rows, field, width, dtype=np.intc):
     if attr is not None and attr.domain == domain and attr.data_type == kind:
         data = attr.data
         if len(data) != len(rows):
-            raise ValueError("capture", f"inconsistent attribute length for {name}")
+            raise BatonError("capture", f"inconsistent attribute length for {name}")
         return _read(data, "vector" if kind == "FLOAT_VECTOR" else "value", width, dtype)
     return _read(rows, field, width, dtype)
 
@@ -93,7 +132,7 @@ def _python_columns(vertices, layer, offsets, members, weights):
     member, weight, end = members.append, weights.append, offsets.append
     for index, vertex in enumerate(vertices):
         if vertex.index != index:
-            raise ValueError("identity", f"unexpected deform vertex at {index}")
+            raise BatonError("identity", f"unexpected deform vertex at {index}")
         if layer is None:
             row = [(g.group, g.weight) for g in vertex.groups]
         else:
@@ -185,7 +224,7 @@ def _deform_views(data, vertices):
     words = memoryview(data).cast("i")
     end = vertices + 1
     if words.readonly or len(words) < end or words[0] != 0 or words[vertices] * 2 != len(words) - end:
-        raise ValueError("capture", "inconsistent deform columns")
+        raise BatonError("capture", "inconsistent deform columns")
     split = end + words[vertices]
     return words[:end], words[end:split], memoryview(data).cast("f")[split:]
 
@@ -212,7 +251,7 @@ def _memberships(mesh, low_memory, pack, *, original=None, capture_deform=None):
                 bm.verts.layers.int.new()
             bm.from_mesh(mesh, face_normals=False, vertex_normals=False, use_shape_key=False)
         if len(bm.verts) != len(mesh.vertices):
-            raise ValueError("identity", "deform layer vertex count changed while reading mesh")
+            raise BatonError("identity", "deform layer vertex count changed while reading mesh")
         layer = bm.verts.layers.deform.active
         if copied and layer is None:
             # Never infer an empty source from a missing temporary layer.
@@ -227,13 +266,13 @@ def _memberships(mesh, low_memory, pack, *, original=None, capture_deform=None):
 
 def _original(ob, kind, *, check_layer=True):
     if ob is None or ob.type != kind or ob.data is None:
-        raise ValueError("identity", f"choose a {kind} object with data")
+        raise BatonError("identity", f"choose a {kind} object with data")
     if ob.is_evaluated or ob.data.is_evaluated or ob.original != ob or ob.data.original != ob.data:
-        raise ValueError("evaluated", "pass the original object, use evaluated=True for inspection")
+        raise BatonError("evaluated", "pass the original object and use evaluated=True for inspection")
     if ob.mode != "OBJECT" or ob.data.is_editmode:
-        raise ValueError("mode", f"return {ob.name} to Object Mode")
+        raise BatonError("mode", f"return {ob.name!r} to Object Mode")
     if check_layer and bpy.context.view_layer.objects.get(ob.name) != ob:
-        raise ValueError("identity", f"include {ob.name} in the active view layer")
+        raise BatonError("identity", f"include {ob.name!r} in the active view layer")
 
 
 class _CheckData(dict):
@@ -277,13 +316,13 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only, c
     _original(ob, "MESH")
     if writing and (ob.data.users != 1 or not ob.is_editable or not ob.data.is_editable
                     or ob.override_library or ob.data.override_library):
-        raise ValueError("readonly", "choose a single-user editable local mesh")
+        raise BatonError("readonly", "choose a single-user editable local mesh")
     mods = [m for m in ob.modifiers if m.type == "ARMATURE"]
     if len(mods) != 1:
-        raise ValueError("armature", "use exactly one Armature modifier")
+        raise BatonError("armature", "use exactly one Armature modifier")
     mod = mods[0]
     if not mod.use_vertex_groups or mod.use_bone_envelopes or mod.vertex_group or not mod.show_viewport:
-        raise ValueError("binding", "enable vertex groups and viewport, disable envelopes and modifier mask")
+        raise BatonError("binding", "enable vertex groups and viewport. Disable envelopes and the modifier mask")
     rig = mod.object
     _original(rig, "ARMATURE")
     source = ob.evaluated_get(bpy.context.evaluated_depsgraph_get()) if evaluated else ob
@@ -303,12 +342,12 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only, c
     for bone in rig_bones:
         name, ancestor = bone.name, bone.parent
         if name in palette:
-            raise ValueError("ambiguous", f"duplicate bone {name!r}")
+            raise BatonError("ambiguous", f"duplicate bone {name!r}")
         parent = None
         if ancestor:
             parent = palette.get(ancestor.name)
             if parent is None:
-                raise ValueError("parent", f"missing earlier parent for {name}")
+                raise BatonError("parent", f"missing earlier parent for {name!r}")
         palette[name] = len(bones)
         if geometry_only:
             bones.append((name, parent, bone.use_deform, bone.length))
@@ -318,7 +357,7 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only, c
     groups = []
     for group in source.vertex_groups:
         if group.index != len(groups):
-            raise ValueError("identity", f"unexpected group index for {group.name}")
+            raise BatonError("identity", f"unexpected group index for {group.name!r}")
         name = group.name
         groups.append((name, palette.get(name), group.lock_weight))
     data = _CheckData(mesh, rig_bones, contract=CONTRACT, ids=ids, binding=binding, evaluated=evaluated,
@@ -340,7 +379,7 @@ def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=T
     try:
         return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack, _geometry_only, _capture_deform)
     except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
-        raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
+        raise BatonError("capture", "refresh the mesh and rig") from exc
 
 
 _BUSY = '_baton_active_transaction'
@@ -570,7 +609,7 @@ def _write(ob, runs, journal):
             try:
                 weights = memoryview(value).cast("f")
                 if len(weights) != len(vertices):
-                    raise ValueError("shape", "expected one packed weight per vertex")
+                    raise BatonError("shape", "expected one packed weight per vertex")
                 for start in range(0, len(vertices), _WRITE_BLOCK_SIZE):
                     ids = vertices[start:start + _WRITE_BLOCK_SIZE]
                     values = weights[start:start + _WRITE_BLOCK_SIZE]
@@ -605,7 +644,7 @@ class Selection(NamedTuple):
     def check(self, ob):
         """Reject a changed selection on the original mesh."""
         if self != _selection(ob):
-            raise ValueError("stale", "vertex selection changed, repeat review")
+            raise BatonError("stale", "vertex selection changed, repeat review")
 
 
 def _selection(ob):
@@ -620,7 +659,7 @@ def _selection(ob):
 def _check_selection(ob, evidence):
     if evidence is not None:
         if type(evidence) is not Selection:
-            raise ValueError("selection", "pass the original selection evidence")
+            raise BatonError("selection", "pass the original selection evidence")
         evidence.check(ob)
 
 
@@ -650,7 +689,7 @@ class _Reader(Enum):
             # Rust owns reader selection and consumes the journal once.
             # Any exception ends this check without a second read.
             if plan._check_live(mesh, *args) not in ("native", "rna"):
-                raise ValueError("version", "unexpected live reader result")
+                raise BatonError("version", "unexpected live reader result")
             return
         if self is _Reader.RNA:
             return plan._check_rows(mesh.vertices, None, False, *args)
@@ -665,7 +704,7 @@ class Adapter:
                 or getattr(native, "GROUP_PLANS", None) != GROUP_PLANS
                 or getattr(native, "COORDINATED_EDITS", None) != COORDINATED_EDITS
                 or not isinstance(getattr(native, "CheckedEdit", None), type)):
-            raise ValueError("version", "install the matching native wheel and adapter together")
+            raise BatonError("version", "install the matching native wheel and adapter together")
         self._native = native
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
@@ -704,11 +743,11 @@ class Adapter:
                     ob.data.vertices, pack=self._pack)
             except ValueError as exc:
                 # Match ReadGuard.check for source drift on the streamed path.
-                if guard and exc.args and exc.args[0] == "stale":
-                    raise ValueError("stale", "source changed, repeat review") from exc
+                if guard and diagnostic(exc).code == "stale":
+                    raise BatonError("stale", "source changed, repeat review") from exc
                 raise
             except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
-                raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
+                raise BatonError("capture", "refresh the mesh and rig") from exc
 
         if guard:
             plan.check(state)
@@ -719,13 +758,13 @@ class Adapter:
         else:
             plan.check(state, after)
         if stream:
-            raise ValueError("stale", "snapshot changed during verification")
+            raise BatonError("stale", "snapshot changed during verification")
         return ids
 
     def capture(self, ob, *, evaluated=False, selection=False):
         """Capture an owned snapshot for inspection or planning."""
         if selection and evaluated:
-            raise ValueError("evaluated", "capture selection on the original mesh")
+            raise BatonError("evaluated", "capture selection on the original mesh")
         data = capture(ob, evaluated=evaluated, low_memory=self._low_memory, _pack=self._pack,
                        _capture_deform=self._capture_deform)
         if selection:
@@ -734,9 +773,9 @@ class Adapter:
 
     def _plan(self, edit, direction):
         if type(edit) is not self._edit_type:
-            raise ValueError("edit_type", "prepare the edit with this extension's native module")
+            raise BatonError("edit_type", "prepare the edit with this extension's native module")
         if direction not in ("apply", "revert", "create_groups"):
-            raise ValueError("direction", "choose apply, revert or create_groups")
+            raise BatonError("direction", "choose apply, revert or create_groups")
         return direction == "revert"
 
     def preflight(self, ob, edit, direction="apply", *, selection=None, guards=()):
@@ -781,25 +820,32 @@ class Adapter:
         return _run(self, items, guards, "create_groups")
 
 
+class RecoveryIssue(NamedTuple):
+    """A failed recovery check. Graph-wide failures have no target index."""
+    target_index: int | None
+    code: str
+    detail: str
+
+
 class BatchResult(NamedTuple):
     """Statuses in input order. Index is zero-based, cause is (code, detail)."""
     code: str
     statuses: tuple
     index: int | None = None
-    cause: tuple | None = None
+    cause: Diagnostic | None = None
     guard_index: int | None = None
-    recovery: tuple = ()
+    recovery: tuple[RecoveryIssue, ...] = ()
 
 
-class BatchError(ValueError):
+class BatchError(BatonError):
     """Compatible with ValueError(code, detail), with a structured result."""
     def __init__(self, result):
         self.result = result
         detail = result.cause[1]
         if result.code == "rollback_failed":
-            detail = f"inspect targets before continuing ({detail}, {result.recovery})"
+            detail = f"inspect affected targets before continuing ({detail})"
         elif result.code == "rolled_back":
-            detail = f"original state restored after {detail}"
+            detail = f"original state restored ({detail})"
         elif result.code == "creation_failed":
             detail = f"inspect group additions before continuing ({detail})"
         super().__init__(result.code, detail)
@@ -822,8 +868,8 @@ def _require_ownership():
     # A callback can remove and recreate the identical group at the same
     # address inside a single update. Blender emits no second notification.
     if _foreign_handlers():
-        raise ValueError("ownership", "cannot prove group ownership across dependency-graph callbacks, "
-                         "create approved groups separately and repeat review")
+        raise BatonError("ownership", "graph callbacks prevent ownership checks. "
+                                      "Create approved groups separately and repeat review")
 
 
 def _invalidate(scene, depsgraph):
@@ -871,7 +917,7 @@ class _Step:
         batches = getattr(edit, "packed", edit.batches)
         if self.create_only:
             if not self.names or batches(False):
-                raise ValueError("group_plan", "approve only missing groups with no weight changes")
+                raise BatonError("group_plan", "approve only missing groups with no weight changes")
         elif not dry:
             self.forward, self.inverse = batches(self.undo), batches(not self.undo)
         self.written = _Journal(edit)
@@ -895,7 +941,7 @@ class _Step:
             self.base = len(self.addresses) - self.count
             self.active = self.ob.vertex_groups.active_index if self.base else -1
             if self.active >= self.base:
-                raise ValueError("stale", "select an original group before reverting additions")
+                raise BatonError("stale", "select an original group before reverting additions")
             self.ownership(self.undo)
 
     def ownership(self, after):
@@ -904,12 +950,12 @@ class _Step:
         if not self.create_only:
             _require_ownership()
         if _pointers(self.ob) != self.addresses:
-            raise ValueError("stale", "group identity changed")
+            raise BatonError("stale", "group identity changed")
         if after and not self.create_only and (_invalidate not in bpy.app.handlers.depsgraph_update_post
                       or _receipts.get(self.edit) != (self.ids, self.addresses)):
-            raise ValueError("stale", "group ownership expired, inspect the target")
+            raise BatonError("stale", "group ownership expired, inspect the target")
         if self.base and self.ob.vertex_groups.active_index != self.active:
-            raise ValueError("stale", "active group changed")
+            raise BatonError("stale", "active group changed")
 
     def remember(self, after):
         if not self.names or self.create_only:
@@ -924,7 +970,7 @@ class _Step:
 
     def resize(self, after):
         if self.create_only and not after:
-            raise ValueError("ownership", "permanent additions cannot be removed by this action")
+            raise BatonError("ownership", "permanent additions cannot be removed by this action")
         groups = self.ob.vertex_groups
         goal = len(self.names) if after else 0
         while self.count != goal:
@@ -935,11 +981,11 @@ class _Step:
                 self.addresses += (group.as_pointer(),)
                 self.count += 1
                 if group.index != self.base + self.count - 1 or group.name != name:
-                    raise ValueError("stale", "Blender changed the planned group name or index")
+                    raise BatonError("stale", "Blender changed the planned group name or index")
             else:
                 last = groups[self.base + self.count - 1]
                 if last.name != self.names[self.count - 1]:
-                    raise ValueError("stale", "appended group changed before removal")
+                    raise BatonError("stale", "appended group changed before removal")
                 groups.remove(last)
                 self.addresses = self.addresses[:-1]
                 self.count -= 1
@@ -1000,12 +1046,6 @@ class _Step:
             self.resize(False)
 
 
-def _diagnostic(exc):
-    if isinstance(exc, ValueError) and len(exc.args) == 2:
-        return exc.args
-    return "transaction", f"{type(exc).__name__}: {exc}"
-
-
 def _recover(steps, statuses, started, completed):
     errors = []
 
@@ -1013,9 +1053,9 @@ def _recover(steps, statuses, started, completed):
         # Recovery lost proof of the group identities. An old receipt cannot
         # authorize a later removal, even if Blender reuses the addresses.
         steps[i].remember(False)
-        code, detail = _diagnostic(exc)
+        code, detail = diagnostic(exc)
         statuses[i] = "conflicted" if not uncertain and code == "stale" else "unknown"
-        errors.append((i, code, detail))
+        errors.append(RecoveryIssue(i, code, detail))
 
     for i in reversed(range(started)):
         step = steps[i]
@@ -1045,7 +1085,7 @@ def _inspect_additions(steps, statuses, started):
         bpy.context.view_layer.update()
     except BaseException as exc:
         statuses[:started] = ["unknown"] * started
-        return ((None, *_diagnostic(exc)),)
+        return (RecoveryIssue(None, *diagnostic(exc)),)
     for i in range(started):
         step = steps[i]
         try:
@@ -1053,7 +1093,7 @@ def _inspect_additions(steps, statuses, started):
             statuses[i] = "created"
         except BaseException as exc:
             statuses[i] = "unknown"
-            errors.append((i, *_diagnostic(exc)))
+            errors.append(RecoveryIssue(i, *diagnostic(exc)))
     return tuple(errors)
 
 
@@ -1061,9 +1101,9 @@ def _unique(seen, ob):
     try:
         ids = ob.session_uid, ob.data.session_uid
     except (ReferenceError, AttributeError) as exc:
-        raise ValueError("capture", "refresh the mesh and rig") from exc
+        raise BatonError("capture", "refresh the mesh and rig") from exc
     if seen.intersection(ids):
-        raise ValueError("alias", "object or mesh repeats in batch inputs")
+        raise BatonError("alias", "object or mesh repeats in batch inputs")
     seen.update(ids)
 
 
@@ -1072,7 +1112,7 @@ def _run(adapter, items, guards, direction, dry=False):
     # Share the main-thread exclusion across independently vendored adapters.
     thread = threading.main_thread()
     if hasattr(thread, _BUSY):
-        raise ValueError("nested", "finish the current edit first")
+        raise BatonError("nested", "finish the current edit first")
     setattr(thread, _BUSY, True)
     try:
         return _transaction(adapter, tuple(items), tuple(guards), direction, dry)
@@ -1086,7 +1126,7 @@ def _item(ob, value, selection=None):
     try:
         _original(ob, "MESH", check_layer=False)
     except (ReferenceError, AttributeError) as exc:
-        raise ValueError("capture", "refresh the mesh and rig") from exc
+        raise BatonError("capture", "refresh the mesh and rig") from exc
     return ob, value, selection
 
 
@@ -1106,9 +1146,9 @@ def _transaction(adapter, items, guards, direction, dry):
 
     try:
         if not items and not (dry and guards):
-            raise ValueError("empty", "choose at least one target")
+            raise BatonError("empty", "choose at least one target")
         if not items and direction != "apply":
-            raise ValueError("direction", "a source-only check has no edit direction")
+            raise BatonError("direction", "a source-only check has no edit direction")
         for index, item in enumerate(items):
             ob, edit, selection = _item(*item)
             steps.append(_Step(adapter, ob, edit, direction, selection, dry))
@@ -1116,7 +1156,7 @@ def _transaction(adapter, items, guards, direction, dry):
         for guard_index, item in enumerate(guards):
             ob, guard, selection = _item(*item)
             if type(guard) is not adapter._native.ReadGuard:
-                raise ValueError("guard_type", "use this module's immutable read guard")
+                raise BatonError("guard_type", "use this module's immutable read guard")
             dependencies.append((ob, guard, selection))
         guard_index = None
         # Flush graph callbacks once per boundary. No further graph update
@@ -1170,17 +1210,18 @@ def _transaction(adapter, items, guards, direction, dry):
                 step.verify(not step.undo, reviewed=True)
         return BatchResult("ok", tuple(statuses))
     except BaseException as exc:
-        cause = _diagnostic(exc)
         # Only started targets can need their prepared inverse. Relieve
         # memory pressure before allocating recovery scratch.
         for i in range(started, len(steps)):
             steps[i].release_batches()
         if started and direction == "create_groups":
             errors = _inspect_additions(steps, statuses, started)
-            code = "creation_failed"
+            outcome = "creation_failed"
         else:
             errors = _recover(steps, statuses, started, completed)
-            code = ("rollback_failed" if errors else "rolled_back") if started else cause[0]
+            outcome = "rollback_failed" if errors else "rolled_back"
+        cause = diagnostic(exc)
+        code = outcome if started else cause.code
         raise BatchError(BatchResult(code, tuple(statuses), index, cause, guard_index, errors)) from exc
     finally:
         for i in range(started):

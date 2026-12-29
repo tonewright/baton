@@ -32,7 +32,13 @@ python tools/check.py $env:BLENDER_45 $env:BLENDER_51
 under `.work` for each executable. It creates separate resource, config,
 script, extension and data directories before launching Blender with factory
 startup, offline mode and automatic script execution disabled. The probe
-has no panel. Look for `Baton live checks passed` once per Blender version.
+has no panel. Look for one `probe_passed` event per run.
+
+Baton tools emit one JSON object per event alongside Blender and Cargo
+output. Filter for `"source":"baton"`. Each record has `level` and `event`.
+Metrics include their units in the field name. A null peak delta means a
+previous allocation masked the measurement. Check the process exit status
+to detect failure.
 
 To run the [interactive checks](../tools/interactive.py), add `--interactive`
 to the last command. Each run opens a separate Blender window, saves a
@@ -193,8 +199,26 @@ and endpoint spacing and uses a private scratch buffer per comparison.
 
 ## Handle failures
 
-For a Baton `ValueError(code, detail)`, branch on `exc.args[0]` and show
-the detail. Let unexpected Python exceptions propagate to your error handler.
+Branch on codes. Display the detail and retain the original exception
+for debugging. Rust exposes `Error::code()` and `Error::detail()`. Tuple
+access still works. In Python, `baton.diagnostic(exc)` reads both native
+and adapter failures. Existing `ValueError(code, detail)` handlers work
+unchanged. Rust errors and Python diagnostics display as `[code] detail`.
+
+```python
+try:
+    adapter.apply_many(targets, guards=guards)
+except baton.BatchError as exc:
+    report = exc.result
+    show_failure(report.code, report.cause.detail, report.statuses)
+    for issue in report.recovery:
+        show_recovery(issue.target_index, issue.code, issue.detail)
+    raise
+```
+
+The embedded library leaves logging to the consumer. Use separate fields
+for the outcome, original cause and recovery issues. Avoid formatting
+arbitrary exception objects during recovery.
 
 | Code | Suggested response |
 | --- | --- |
@@ -209,7 +233,8 @@ the detail. Let unexpected Python exceptions propagate to your error handler.
 | `creation_failed` | Inspect group additions before continuing. Partial additions may remain. |
 | `rolled_back` | Report the failed write. Baton verified the state at entry to the operation. |
 | `rollback_failed` | Stop further writes. Preserve the error and inspect the scene for partial changes. |
-| `memory` in `result.recovery` | Baton could not allocate the required journal stages. Inspect the affected target before further edits. |
+| `memory` | Free memory. Inspect the recovery report before retrying a write. |
+| `transaction` | Check the original exception and inspect target statuses. |
 
 A `baton.BatchError` also carries a [per-target report](TRANSACTIONS.md#failure-and-recovery).
 Use [coordinated edits](TRANSACTIONS.md#edit-several-meshes) for multiple

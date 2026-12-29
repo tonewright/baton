@@ -7,6 +7,8 @@ from pathlib import Path
 import subprocess
 import tempfile
 
+from events import emit
+
 ROOT = Path(__file__).resolve().parents[1]
 
 
@@ -54,5 +56,10 @@ if __name__ == "__main__":
         elif not (args.memory or args.batch_profile):
             runs = (None,)
         for case in runs:
-            with tempfile.TemporaryDirectory(dir=scratch) as home:
-                verify(exe.resolve(strict=True), Path(home), args.profile, case, interactive=args.interactive)
+            try:
+                with tempfile.TemporaryDirectory(dir=scratch) as home:
+                    verify(exe.resolve(strict=True), Path(home), args.profile, case, interactive=args.interactive)
+            except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                emit("probe_failed", level="error", mode="interactive" if args.interactive else "background",
+                     case=case, error_type=type(exc).__name__, exit_code=getattr(exc, "returncode", None))
+                raise

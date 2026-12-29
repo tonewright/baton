@@ -83,6 +83,9 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   one-ULP weight change. An edit adding an eighth entry must detect
   an unexpected ninth before Revert. Triangle-only checks must reject reordered
   loop triples while avoiding temporary tessellation data.
+- **Diagnostics.** A write and its inverse raise exceptions that cannot
+  be formatted. The probe checks the cause, recovery fields, tuple
+  compatibility and restoration of the other target.
 - **Reader failures.** The probe injects failures at preflight, readback,
   journal validation and final verification. It checks the number of write
   calls, the actual weights, the primary diagnostic, the recovery diagnostic

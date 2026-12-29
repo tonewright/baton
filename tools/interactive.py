@@ -10,10 +10,11 @@ import bpy
 from bl_ext.user_default import baton_probe as probe
 from bl_ext.user_default.baton_probe import baton, native
 
-scripts = Path(__file__).parent
-fixtures = runpy.run_path(str(scripts / "fixtures.py"))
+events = runpy.run_path(str(Path(__file__).with_name("events.py")))
+emit, load = events["emit"], events["load"]
+fixtures = load("fixtures.py")
 home = fixtures["initialize"](background=False)
-large = runpy.run_path(str(scripts / "large.py"))
+large = load("large.py")
 weights = fixtures["weights"]
 
 
@@ -43,7 +44,7 @@ def checked_copy(bm, ob, copy=baton._copy_weights):
 def exercise():
     rig = fixtures["armature"]()
     if "--memory" in sys.argv:
-        memory = runpy.run_path(str(scripts / "memory.py"))
+        memory = load("memory.py")
         memory["sparse"](rig, large, sys.argv[-1])
         return
 
@@ -155,7 +156,7 @@ def tick():
             next(steps)
         return 0.1
     except StopIteration:
-        print("Baton interactive checks passed", flush=True)
+        emit("probe_passed", mode="interactive")
         (home / "passed").touch()
     except Exception:
         traceback.print_exc()

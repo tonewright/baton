@@ -5,6 +5,8 @@ import re
 import tomllib
 from urllib.parse import unquote, urlsplit
 
+from events import emit
+
 ROOT = Path(__file__).resolve().parents[1]
 FENCE = re.compile(r"^```(\w*)\n(.*?)^```$", re.MULTILINE | re.DOTALL)
 LINK = re.compile(r"\]\(([^)\s]+)\)")
@@ -44,4 +46,4 @@ if __name__ == "__main__":
     scripts = [p for d in ("example", "python", "tools") for p in (ROOT / d).rglob("*.py")]
     for script in scripts:
         compile(script.read_bytes(), str(script), "exec")
-    print(f"Checked {len(docs)} Markdown files and {len(scripts)} Python sources")
+    emit("docs_passed", markdown_files=len(docs), python_files=len(scripts))

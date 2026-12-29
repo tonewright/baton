@@ -96,6 +96,58 @@ def failure(code, fn, *args, **kwargs):
     raise AssertionError(f"expected {code}")
 
 
+def diagnostics(adapter, fixture, rig, weights):
+    class BrokenError(RuntimeError):
+        def __str__(self):
+            raise AssertionError("exception formatting during recovery")
+
+    assert baton.diagnostic(MemoryError()).code == "memory"
+    assert baton.diagnostic(ValueError("stale", object())).code == "transaction"
+    assert baton.diagnostic(ValueError("bad code", "detail")).code == "transaction"
+    assert baton.diagnostic(ValueError("ok", "unexpected")).code == "transaction"
+    assert baton.diagnostic(RuntimeError("line one\nline two")).detail == "line one line two"
+
+    write = baton._write
+    for fail_inverse in (False, True):
+        meshes = [fixture(rig, 3) for _ in range(2)]
+        plans = [(m, native.prepare(adapter.capture(m))[0]) for m in meshes]
+        original = [weights(m) for m in meshes]
+        cause = BrokenError("forward failed")
+        restored = []
+
+        def interrupt(ob, runs, journal):
+            if journal is None:
+                restored.append(ob)
+                if fail_inverse and ob == meshes[1]:
+                    raise BrokenError("inverse failed")
+            elif ob == meshes[1]:
+                write(ob, runs[:1], journal)
+                raise cause
+            write(ob, runs, journal)
+
+        with patch.object(baton, "_write", interrupt):
+            try:
+                adapter.apply_many(plans)
+            except baton.BatchError as exc:
+                result = exc.result
+                assert exc.__cause__ is cause
+                assert exc.args == exc.diagnostic == baton.diagnostic(exc)
+                assert result.cause == ("transaction", "forward failed")
+                assert result.index == 1 and result.guard_index is None
+                assert str(exc).startswith(f"[{result.code}] ") and "inverse failed" not in str(exc)
+            else:
+                raise AssertionError("expected write failure")
+        assert restored == meshes[::-1] and weights(meshes[0]) == original[0]
+        if fail_inverse:
+            assert result.code == "rollback_failed" and result.statuses == ("restored", "unknown")
+            issue, = result.recovery
+            assert issue == (1, "transaction", "inverse failed")
+            assert issue.target_index == 1 and issue.code == result.cause.code
+        else:
+            assert result.code == "rolled_back" and result.statuses == ("restored", "restored")
+            assert not result.recovery and weights(meshes[1]) == original[1]
+
+
 def reader_failures(adapter, fixture, rig, weights):
     """Lose a live read at each verification boundary of a single write."""
     assert adapter._reader is baton._Reader.LIVE
@@ -636,12 +688,11 @@ def profile(rig, large, counters, case):
     end = counters()
     for m, original in inputs:
         large["verify"](adapter.capture(m), original)
-    mib = [ready.private, ready.peak_pagefile, success.peak_pagefile, end.peak_pagefile, end.peak_ws]
-    print("Batch", case, "planned private MiB", round(planned.private/2**20, 1),
-          "Apply captures", reads, "ms", {k:round(v,1) for k,v in times.items()},
-          "main thread CPU ms", {k:round(cpu[k],1) for k in ("apply", "revert", "recovery")},
-          "MiB ready/previous peak/apply peak/end peak/peak WS",
-          [round(v/2**20,1) for v in mib], flush=True)
+    memory = dict(ready_private=ready.private, planned_private=planned.private, prior_peak=ready.peak_pagefile,
+                  apply_peak=success.peak_pagefile, final_peak=end.peak_pagefile, peak_working_set=end.peak_ws)
+    emit("batch", case=case, apply_captures=reads, elapsed_ms={k: round(v, 1) for k, v in times.items()},
+         main_thread_ms={k: round(cpu[k], 1) for k in ("apply", "revert", "recovery")},
+         memory_mib={k: round(v / 2**20, 1) for k, v in memory.items()})
 
     if case == "batch-bmesh":
         # Keep the extra timing runs outside the process peak measurements.
@@ -669,7 +720,7 @@ def compare_structure(source, guard):
             del state
             if i:
                 samples[key].append((perf_counter() - start) * 1000)
-    print("Geometry and rig median ms", {k: round(median(v), 2) for k, v in samples.items()}, flush=True)
+    emit("geometry_rig", median_ms={k: round(median(v), 2) for k, v in samples.items()})
 
 
 def compare_staging(adapter, targets, guards):
@@ -702,7 +753,7 @@ def compare_staging(adapter, targets, guards):
             start = perf_counter()
             method()
             samples[method].append((perf_counter() - start) * 1000)
-    print("Preflight median ms", {m.__name__: round(median(v), 1) for m, v in samples.items()}, flush=True)
+    emit("staging", median_ms={m.__name__: round(median(v), 1) for m, v in samples.items()})
 
 
 def compare_writers(adapter, targets, guards):
@@ -723,8 +774,9 @@ def compare_writers(adapter, targets, guards):
                 end, end_cpu = perf_counter(), thread_time()
             runs[name].append((applied - start, end - applied, apply_cpu - cpu, end_cpu - apply_cpu))
     for name, samples in runs.items():
-        print("Paired", name, "median ms (apply, revert, apply CPU, revert CPU)",
-              [round(1000 * median(column), 1) for column in zip(*samples)], flush=True)
+        stages = ("apply", "revert", "apply_cpu", "revert_cpu")
+        emit("writer", case=name, median_ms={k: round(1000 * median(v), 1)
+                                             for k, v in zip(stages, zip(*samples), strict=True)})
 
 
 def provision(adapter, fixture, rig, weights):

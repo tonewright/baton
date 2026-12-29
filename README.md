@@ -91,55 +91,24 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
-[Transaction checks](docs/PERFORMANCE.md#transaction-weight-checks)
-read the live weights without allocating a temporary BMesh. On
-[two Windows x64 builds](docs/INTEGRATION.md#native-deform-reader)
-Baton reads the deform layer directly in Rust, batching nearby rows
-within a [bounded scratch budget](docs/MEMORY.md#choosing-a-reader).
-On a 100,000-vertex triangle mesh in Blender 5.1.2, median preflight took
-12.7 ms with native geometry and weights and 233.8 ms with streamed RNA.
-Other builds use streamed RNA. In the
-[comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
-both paths reduced peak memory, but RNA took longer on guarded batches.
+[Transaction checks](docs/CONTRACT.md#transaction-reads) compare live
+geometry, rig data and weights without a temporary BMesh. On
+[two qualified Windows x64 builds](docs/INTEGRATION.md#native-deform-reader),
+Baton reads sparse weights directly, compares geometry in blocks and
+reads rest matrices in bulk. Other builds use RNA.
 
-On those same builds [live structure checks](docs/INTEGRATION.md#live-geometry)
-compare geometry in blocks of up to 64 KiB and read rest matrices in bulk.
-Every check rereads the current mesh and rig.
+For [several targets](docs/TRANSACTIONS.md#stage-several-edits-from-one-source),
+share a reviewed donor and verify it at each staging boundary. A guard
+still checks the complete live source. On RNA this can take longer than
+recapturing the donor.
 
-When a dependency graph handler is installed, the default adapter can
-[capture sparse weights directly](docs/MEMORY.md#sparse-weight-extraction)
-on the same two Windows builds. Eligible captures need no temporary
-Blender objects, BMesh or copy operator. Other builds keep the BMesh path.
+With graph handlers active, qualified builds also support direct initial
+capture. To avoid a temporary BMesh on other builds, use
+`baton.Adapter(native, low_memory=True)`. This option affects initial
+capture only.
 
-For large meshes without graph handlers, Baton can copy just
-the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)
-in the Blender 5.1.2 UI, extraction took 93 ms instead of 132 ms and added
-25 MiB of peak commit instead of 144 MiB. This optimization applies to
-initial capture. Edit checks keep their existing graph update boundaries.
-
-On an [already triangulated 100k-vertex mesh](docs/PERFORMANCE.md#authoring-capture-and-verification),
-matching guard checks use at most 64 KiB of numeric scratch. On Blender 5.1.2
-the median check fell from 18.0 to 7.0 ms and capture from 205.8 to 186.7 ms.
-
-Use `adapter.capture(mesh)` to pack group memberships in Rust. Apply and Revert
-[batch distinct weights](docs/CONTRACT.md#writing-distinct-values) while preserving exact f32 values.
-On the [100,000-vertex test mesh](docs/PERFORMANCE.md#single-mesh-measurements) this reduced
-Blender write calls from 186,426 to 17,960. Repeated weights already share a call.
-
-| Blender on Windows x64 | Apply to three meshes | Peak process commit through recovery |
-| :--- | ---: | ---: |
-| 4.5.9 LTS | 1.25 s | 347 MiB |
-| 5.1.2 | 1.33 s | 440 MiB |
-
-[Historical three-run medians](docs/PERFORMANCE.md#batch-measurements) with the previous BMesh reader,
-one guarded source and three targets of 50,000 vertices each. Apply includes validation,
-writes and readback. The memory measurement also covers Revert and an interrupted Apply.
-
-The default reader skips shape-key layers in its temporary BMesh. On a
-[200,000-vertex mesh with 25 keys](docs/MEMORY.md#shape-key-memory), peak process
-commit fell by 198 MiB on Blender 4.5.9 and 211 MiB on 5.1.2 compared with v0.2.1.
-For a smaller peak, `baton.Adapter(native, low_memory=True)`
-[reads memberships directly](docs/MEMORY.md#choosing-a-reader) and avoids the BMesh entirely.
+See [timings](docs/PERFORMANCE.md), [memory measurements](docs/MEMORY.md)
+and [profile commands](docs/INTEGRATION.md#reproduce-the-profiles).
 
 ## Project
 

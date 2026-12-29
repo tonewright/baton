@@ -44,8 +44,9 @@ def counters():
 
 def report(stage):
     m = counters()
-    print(stage, "private / peak commit / working set / peak working set MiB",
-          *(round(n / 2**20, 1) for n in (m.private, m.peak_pagefile, m.ws, m.peak_ws)), flush=True)
+    emit("memory", stage=stage, private_mib=round(m.private / 2**20, 1),
+         peak_commit_mib=round(m.peak_pagefile / 2**20, 1), working_set_mib=round(m.ws / 2**20, 1),
+         peak_working_set_mib=round(m.peak_ws / 2**20, 1))
     return m
 
 
@@ -115,10 +116,9 @@ class MeasuredMesh:
         loaded = counters()
         assert len(self.bm.verts.layers.shape) == 0, "temporary BMesh copied shape keys"
         peak = (loaded.peak_pagefile - start.private) / 2**20
-        print("BMesh load ms / private delta MiB / peak above entry MiB",
-              round(elapsed*1000, 1), round((loaded.private-start.private) / 2**20, 1),
-              round(peak, 1) if loaded.peak_pagefile > start.peak_pagefile else "prior peak higher",
-              flush=True)
+        emit("bmesh_load", elapsed_ms=round(elapsed*1000, 1),
+             private_delta_mib=round((loaded.private-start.private) / 2**20, 1),
+             peak_delta_mib=round(peak, 1) if loaded.peak_pagefile > start.peak_pagefile else None)
 
     @property
     def verts(self):
@@ -150,7 +150,7 @@ def callback_profile(ob, original, verify):
         report("callback capture")
         verify(data, original)
         if not isinstance(data["offsets"], memoryview):
-            print("Callback capture used the compatibility reader", flush=True)
+            emit("callback_capture", reader="fallback")
             return
         native.read_guard(data).check(previous.capture(ob))
         del data
@@ -161,8 +161,8 @@ def callback_profile(ob, original, verify):
                 adapter.capture(ob)
                 if i:
                     samples[adapter].append((perf_counter() - tick) * 1000)
-        print("Callback capture BMesh / native median ms",
-              *(round(median(s), 2) for s in samples.values()), flush=True)
+        emit("callback_capture", reader="native", median_ms={"bmesh": round(median(samples[previous]), 2),
+                                                            "native": round(median(samples[current]), 2)})
     finally:
         handlers.remove(observe)
 
@@ -206,11 +206,9 @@ def sparse(rig, large, run):
         rows = read(points, measured_pack)
         assert copy.call_count == int(points)
     end = report("extracted")
-    print(run, "private above ready at pack completion MiB",
-          round((packed.private - ready.private) / 2**20, 2), flush=True)
     delta = (end.peak_pagefile - ready.private) / 2**20
-    print(run, "peak commit above ready MiB",
-          round(delta, 2) if end.peak_pagefile > ready.peak_pagefile else "masked by setup", flush=True)
+    emit("sparse_pack", case=run, private_delta_mib=round((packed.private-ready.private) / 2**20, 2),
+         peak_delta_mib=round(delta, 2) if end.peak_pagefile > ready.peak_pagefile else None)
     large["verify"](dict(zip(("offsets", "members", "weights"), rows, strict=True)), original)
     reference = baton._memberships(ob.data, True, native._deform_columns)
     for column, expected in zip(rows, reference, strict=True):
@@ -224,7 +222,8 @@ def sparse(rig, large, run):
                 read(use_points)
                 if i:
                     samples[use_points].append((perf_counter() - tick) * 1000)
-        print("Full / vertex-only median ms", *(round(median(s), 2) for s in samples), flush=True)
+        emit("sparse_read", median_ms={"full": round(median(samples[0]), 2),
+                                       "vertices": round(median(samples[1]), 2)})
     assert fingerprint(ob.data) == before
 
 
@@ -232,7 +231,7 @@ def measure(rig, large, run):
     case, reader = run.split("-")
     direct = reader == "direct"
     adapter = baton.Adapter(native, low_memory=direct)
-    print("Memory case", run, flush=True)
+    emit("memory_started", case=run)
     height = 200 if case == "keys100" else 400
     ob, original = large["grid"](rig, 500, height, 262144)
     decorate(ob, case)
@@ -255,9 +254,9 @@ def measure(rig, large, run):
         apply = perf_counter() - start
     end = report("applied")
     delta = (end.peak_pagefile - ready.private) / 2**20
-    print("Peak commit above ready MiB", round(delta, 1) if end.peak_pagefile > ready.peak_pagefile else "masked by setup",
-          "capture / conversion / transfer / checked apply ms",
-          *(round(t*1000, 1) for t in (capture, conversion, transfer, apply)), flush=True)
+    times = dict(capture=capture, conversion=conversion, transfer=transfer, apply=apply)
+    emit("memory_summary", case=run, elapsed_ms={k: round(t*1000, 1) for k, t in times.items()},
+         peak_delta_mib=round(delta, 1) if end.peak_pagefile > ready.peak_pagefile else None)
     del plan
     assert fingerprint(ob.data) == before
     swapped = original[:, [2, 1, 0, 3]]
@@ -266,4 +265,4 @@ def measure(rig, large, run):
         with patch.object(baton, "bmesh", SimpleNamespace(new=forbid_copy) if direct else bmesh):
             large["partial_write"](ob, swapped, adapter)
         assert fingerprint(ob.data) == before
-    print("Memory case passed", run, flush=True)
+    emit("memory_passed", case=run)

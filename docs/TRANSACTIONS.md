@@ -22,29 +22,27 @@ and the default capture dictionary are unchanged. Existing `Edit::new`,
 | Owned read guards and coordinated edits | `baton.COORDINATED_EDITS` and `native.COORDINATED_EDITS` |
 | Optional original vertex selection | `baton.VERTEX_SELECTION` |
 
-To upgrade to 0.2.3, include the `deform` crate in your source checkout,
-rebuild the wheel, replace the adapter and restart Blender. Use
-`adapter.capture(mesh)` for native packing. The module-level
-`baton.capture(mesh)` still uses Python.
+For 0.3.0, include the `deform` crate, rebuild your wheel, replace
+`baton.py` and restart Blender. Use `adapter.capture(mesh)` for native
+packing. The module-level `baton.capture(mesh)` uses Python.
 
-The matching pair streams transaction checks through the
+| Combination | Behavior |
+| --- | --- |
+| Matching 0.3.0 pair | Guarded staging, live geometry and weight checks, direct capture with handlers on qualified hosts |
+| 0.3.0 adapter with 0.2.3 wheel | Guarded staging with portable geometry and the older weight reader |
+| 0.2.3 adapter with 0.3.0 wheel | Earlier staging API, portable geometry and earlier capture paths |
+| 0.3.0 adapter with 0.2.2 wheel | Owned weight columns during checks |
+| 0.3.0 adapter with 0.2.0 wheel | Python reads and per-vertex replacements for distinct weights |
+
+Only a matching pair includes all fixes. Live checks use the
 [native reader or RNA](INTEGRATION.md#native-deform-reader) regardless of
-the initial capture setting. With a 0.2.2 wheel, the 0.2.3 adapter falls
-back to owned weight columns during checks. A 0.2.2 adapter retains its
-previous transaction reader even with the new wheel. A v0.2.0 wheel
-uses the Python reader and per-vertex replacements for distinct weights.
-The adapter rejects older wheels missing `GROUP_PLANS` or `COORDINATED_EDITS`
-with `version`. Check your own module's API separately.
+the initial capture setting. The adapter rejects wheels missing
+`GROUP_PLANS` or `COORDINATED_EDITS` with `version`. Check your product API
+separately.
 
 Call `baton.clear_receipts()` in your extension's `unregister()` to remove
-the handler that tracks group ownership. Discard edits and guards on file
-load, undo, redo or module reload.
-
-When upgrading from 0.2.3, ship both components together. The new adapter
-can stage guarded batches with a 0.2.3 wheel using portable geometry checks.
-The older adapter does not request the new geometry checks or native
-capture with graph handlers. A mixed installation gets only the checks
-and fixes implemented in the components it loads.
+the ownership handler. Discard edits and guards on file load, undo, redo
+or module reload.
 
 ## Edit one mesh
 
@@ -217,15 +215,17 @@ each result and the final batch.
 
 On success the batch returns `BatchResult` with code `ok`. A transaction
 failure raises `BatchError`, a `ValueError(code, detail)` with `.result`.
-Off-thread calls (`thread`) and nested writes (`nested`) raise plain
-`ValueError` before the batch starts.
+Off-thread calls (`thread`) and nested writes (`nested`) raise
+`BatonError` before the batch starts. Both exception types remain
+compatible with `except ValueError`.
 
 - `index` identifies the current target. `guard_index` identifies a failing
-  source. Both are zero-based. A source failure before a particular write
-  can set both. Initial and final source checks have no target index.
-- `cause` holds the original code and detail. Each entry in `recovery` is
-  `(target_index, code, detail)`. A graph refresh failure during inspection
-  of group creation has no target index (`None`).
+  source. Both are zero-based. Both can be set before an individual write.
+  Initial and final source checks have no target index.
+- `cause` is a [Diagnostic](INTEGRATION.md#handle-failures) with `code`
+  and `detail`. Each `RecoveryIssue` in `recovery` has `target_index`,
+  `code` and `detail`. A graph refresh failure during group inspection
+  has no target index (`None`). Both records still unpack as tuples.
 
 | Per-target status | Meaning |
 | --- | --- |

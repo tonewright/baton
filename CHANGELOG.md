@@ -1,44 +1,25 @@
 # Changelog
 
-## Unreleased
+## 0.3.0 — 2026-12-29
 
-- Sped up repeated [RNA verification](docs/CONTRACT.md#transaction-reads)
-  of sparse donors. Short original rows use bounded collection slices.
-  Triangle-only meshes avoid a temporary array of loop triples during
-  portable live checks.
-
-- Hardened live reads against incomplete RNA columns and inconsistent
-  geometry attribute lengths. Geometry and deform reads now share the same
-  original-mesh checks, including runtime data and session identity.
-- Reduced the packed data retained by failed batches. Recovery can skip
-  optional lookup and selection allocations under memory pressure while
-  still checking every journal entry and the complete live state.
-
-- Reduced [interrupted-write recovery](docs/TRANSACTIONS.md#failure-and-recovery)
-  work. Journal verification uses two bits per planned destination and
-  narrows lookups for long journals. After a full live comparison, rollback
-  skips untouched groups and can filter partially written groups by vertex.
-
-- Batched nearby native sparse weight reads on
-  [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader).
-  Verification checks every fresh row in vertex order. Initial native
-  captures with graph handlers also use the batched reader.
-
-- Accelerated [live geometry and rig checks](docs/CONTRACT.md#transaction-reads)
-  on the two qualified Windows builds. Transactions compare geometry in
-  bounded blocks and read bone rest matrices in bulk. The public snapshot
-  format, graph update boundaries and weight checks are unchanged.
-
-- Added [guarded staging](docs/TRANSACTIONS.md#stage-several-edits-from-one-source)
-  with `Adapter.check_guard`, guarded `preflight` and `preflight_many`.
-  Native planners can share the validated donor through `ReadGuard::snapshot`.
-  Apply and Revert still verify the live inputs at each write boundary.
-
-- Accelerated ordinary original-mesh capture with dependency graph handlers
-  on the [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader).
-  The default adapter writes sorted sparse rows directly into owned
-  Exchange 1 buffers. Existing wheels, unrecognized builds and evaluated
-  captures keep their previous readers. Transaction checks remain separate.
+- [Stage multiple edits](docs/TRANSACTIONS.md#stage-several-edits-from-one-source)
+  with one reviewed donor. Use `Adapter.check_guard`, guarded `preflight`,
+  `preflight_many` and Rust `ReadGuard::snapshot`. Apply and Revert still
+  check live inputs at each write boundary.
+- On [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader),
+  capture sparse weights directly with graph handlers active, compare
+  geometry in blocks and read bone matrices in bulk.
+- Reduce [RNA verification](docs/CONTRACT.md#transaction-reads) work for
+  short original rows and triangular meshes. Incomplete columns and
+  inconsistent attribute lengths stop the check.
+- Use less memory for [interrupted writes](docs/TRANSACTIONS.md#failure-and-recovery).
+  Verify the full journal before restoring touched destinations.
+- Read [structured diagnostics](docs/INTEGRATION.md#handle-failures) in
+  Rust and Python. Exceptions keep their original causes. Probe metrics
+  now use JSON events. Update tools that parse display text.
+- [Upgrade](docs/TRANSACTIONS.md#compatibility) the wheel and adapter
+  together and restart Blender. Exchange 1, capability versions, Rust
+  1.95 and the CPython 3.11 ABI floor are unchanged.
 
 ## 0.2.3 — 2026-12-29
 

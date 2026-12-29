@@ -1,4 +1,13 @@
 use baton::{Bone, Change, Edit, Group, Snapshot, Weights};
+
+#[test]
+fn diagnostic_fields_match_the_tuple_contract() {
+    let error = baton::Error("stale", "weights changed".into());
+    assert_eq!(error.code(), error.0);
+    assert_eq!(error.detail(), error.1);
+    assert_eq!(error.to_string(), "[stale] weights changed");
+}
+
 fn sample() -> Snapshot {
     let identity = std::array::from_fn(|i| std::array::from_fn(|j| if i == j { 1. } else { 0. }));
     Snapshot {
