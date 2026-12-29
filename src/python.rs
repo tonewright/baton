@@ -1,134 +1,20 @@
 //! PyO3 utilities for inclusion in the consumer's cdylib. No global module.
-use crate::{Bone, CONTRACT, Edit, Error, Group, Matrix, Snapshot, Weights};
+mod buffers;
+mod rows;
+
+use crate::edit::ExpectedRows;
+use crate::{CONTRACT, Edit, Error, Snapshot};
+pub use buffers::copy;
+use buffers::{matches_snapshot, matches_structure, validated_copy};
 use pyo3::IntoPyObjectExt;
-use pyo3::buffer::{Element, PyBuffer};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
+use rows::{check_live, check_rows};
 
 /// Convert an exchange error to Python's `ValueError(code, detail)`.
 pub fn diagnostic(Error(code, detail): Error) -> PyErr {
     PyValueError::new_err((code, detail))
-}
-
-fn field<'py>(data: &Bound<'py, PyAny>, key: &str) -> PyResult<Bound<'py, PyAny>> {
-    data.get_item(key)
-        .map_err(|_| diagnostic(Error("field", format!("missing {key}"))))
-}
-
-fn buffer<T: Element>(
-    data: &Bound<'_, PyAny>,
-    key: &str,
-    format: u8,
-    width: usize,
-) -> PyResult<PyBuffer<T>> {
-    let b = PyBuffer::<T>::get(&field(data, key)?).map_err(|e| {
-        diagnostic(Error(
-            "dtype",
-            format!(
-                "{key} needs aligned native {} elements ({e})",
-                format as char
-            ),
-        ))
-    })?;
-    if b.format().to_bytes() != [format] {
-        return Err(diagnostic(Error(
-            "dtype",
-            format!("{key} needs native format {}", format as char),
-        )));
-    }
-    if !b.is_c_contiguous() || b.suboffsets().is_some() {
-        return Err(diagnostic(Error(
-            "layout",
-            format!("{key} needs direct C-contiguous storage"),
-        )));
-    }
-    let valid = match b.shape() {
-        [n] if width == 1 => *n == b.item_count(),
-        [n, w] if width > 1 => *w == width && n.checked_mul(width) == Some(b.item_count()),
-        _ => false,
-    };
-    if !valid || b.shape()[0] > i32::MAX as usize {
-        return Err(diagnostic(Error(
-            "shape",
-            format!(
-                "{key} has shape {:?}, expected i32 row count with width {width}",
-                b.shape()
-            ),
-        )));
-    }
-    Ok(b)
-}
-
-fn table<T: Element + Default, const N: usize>(
-    data: &Bound<'_, PyAny>,
-    key: &str,
-    format: u8,
-) -> PyResult<Vec<[T; N]>> {
-    let b = buffer::<T>(data, key, format, N)?;
-    let mut out = vec![[T::default(); N]; b.shape()[0]];
-    b.copy_to_slice(data.py(), out.as_flattened_mut())
-        .map_err(|e| diagnostic(Error("copy", format!("{key}: {e}"))))?;
-    Ok(out)
-}
-
-fn column<T: Element>(data: &Bound<'_, PyAny>, key: &str, format: u8) -> PyResult<Vec<T>> {
-    buffer::<T>(data, key, format, 1)?
-        .to_vec(data.py())
-        .map_err(|e| diagnostic(Error("copy", format!("{key}: {e}"))))
-}
-
-type BoneRow = (String, Option<usize>, bool, Matrix, f64);
-type GroupRow = (String, Option<usize>, bool);
-
-/// Copy under the GIL, releasing every buffer export before returning.
-/// Call [`Snapshot::validate`] before consuming any indices.
-pub fn copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
-    macro_rules! read {
-        ($name:literal,$t:ty) => {
-            field(data, $name)?
-                .extract::<$t>()
-                .map_err(|e| diagnostic(Error("field", format!("invalid {}: {e}", $name))))?
-        };
-    }
-    if read!("contract", u32) != CONTRACT {
-        return Err(diagnostic(Error(
-            "contract",
-            format!("expected exchange version {CONTRACT}"),
-        )));
-    }
-    Ok(Snapshot {
-        ids: read!("ids", [u64; 5]),
-        binding: read!("binding", String),
-        evaluated: read!("evaluated", bool),
-        metres_per_unit: read!("metres_per_unit", f64),
-        mesh_world: read!("mesh_world", Matrix),
-        rig_world: read!("rig_world", Matrix),
-        bones: read!("bones", Vec<BoneRow>)
-            .into_iter()
-            .map(|(name, parent, deform, rest, length)| Bone {
-                name,
-                parent,
-                deform,
-                rest,
-                length,
-            })
-            .collect(),
-        groups: read!("groups", Vec<GroupRow>)
-            .into_iter()
-            .map(|(name, bone, locked)| Group { name, bone, locked })
-            .collect(),
-        positions: table(data, "positions", b'f')?,
-        edges: table(data, "edges", b'i')?,
-        face_offsets: column(data, "face_offsets", b'i')?,
-        corners: column(data, "corners", b'i')?,
-        triangles: table(data, "triangles", b'i')?,
-        weights: Weights {
-            offsets: column(data, "offsets", b'i')?,
-            groups: column(data, "members", b'i')?,
-            values: column(data, "weights", b'f')?,
-        },
-    })
 }
 
 type Batch = (usize, Option<f32>, Py<PyBytes>);
@@ -137,6 +23,8 @@ type PackedBatch = (usize, Py<PyAny>, Py<PyBytes>);
 // Packed indices and weights each occupy one native-endian word.
 const WORD_BYTES: usize = size_of::<i32>();
 type PackedWord = [u8; WORD_BYTES];
+// Bound scratch for snapshot comparisons and owned column packing.
+const COLUMN_BUFFER_WORDS: usize = (64 * 1024) / WORD_BYTES;
 
 fn bytes(
     py: Python<'_>,
@@ -192,7 +80,7 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("EXCHANGE", CONTRACT)?;
     module.add("GROUP_PLANS", 1)?;
     module.add("COORDINATED_EDITS", 1)?;
-    module.add_function(wrap_pyfunction!(_deform_columns, module)?)?;
+    module.add_function(wrap_pyfunction!(rows::_deform_columns, module)?)?;
     module.add_class::<ReadGuard>()?;
     module.add_function(wrap_pyfunction!(read_guard, module)?)?;
     module.add_class::<CheckedEdit>()
@@ -200,12 +88,6 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
 
 #[pyclass(frozen)]
 struct ReadGuard(Snapshot);
-
-fn validated_copy(data: &Bound<'_, PyAny>) -> PyResult<Snapshot> {
-    let snapshot = copy(data)?;
-    snapshot.validate().map_err(diagnostic)?;
-    Ok(snapshot)
-}
 
 #[pyfunction]
 fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
@@ -221,8 +103,37 @@ fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
 
 #[pymethods]
 impl ReadGuard {
+    fn _check_live(&self, mesh: &Bound<'_, PyAny>) -> PyResult<&'static str> {
+        check_live(
+            mesh,
+            &self.0,
+            ExpectedRows::original(&self.0.weights),
+            self.0.groups.len(),
+        )
+    }
+
+    fn _matches_structure(&self, data: &Bound<'_, PyAny>) -> PyResult<bool> {
+        matches_structure(data, &self.0, &self.0.groups)
+    }
+
+    fn _check_rows(
+        &self,
+        vertices: &Bound<'_, PyAny>,
+        layer: &Bound<'_, PyAny>,
+        empty: bool,
+    ) -> PyResult<()> {
+        check_rows(
+            vertices,
+            layer,
+            empty,
+            ExpectedRows::original(&self.0.weights),
+            self.0.groups.len(),
+        )
+    }
+
     fn check(&self, data: &Bound<'_, PyAny>) -> PyResult<()> {
-        if self.0 != validated_copy(data)? {
+        if !matches_snapshot(data, &self.0, &self.0.groups, None)? {
+            validated_copy(data)?;
             return Err(diagnostic(Error(
                 "stale",
                 "source changed, repeat review".into(),
@@ -232,26 +143,31 @@ impl ReadGuard {
     }
 }
 
-#[pymethods]
+type Progress<'py> = (
+    Vec<(usize, Bound<'py, PyBytes>)>,
+    usize,
+    Bound<'py, PyBytes>,
+    Bound<'py, PyBytes>,
+);
+
 impl CheckedEdit {
-    fn check_progress(
-        &self,
-        data: &Bound<'_, PyAny>,
-        undo: bool,
-        runs: Vec<(usize, Bound<'_, PyBytes>)>,
-    ) -> PyResult<()> {
-        self._check_partial(data, undo, runs, 0, &[], &[])
+    fn expected(&self, after: bool, progress: Option<Progress<'_>>) -> PyResult<ExpectedRows<'_>> {
+        if let Some((runs, group, base, middle)) = progress {
+            // During recovery "after" identifies the state at entry (undo).
+            self.progress(after, runs, group, base.as_bytes(), middle.as_bytes())
+        } else {
+            Ok(self.0.rows(after))
+        }
     }
 
-    fn _check_partial(
+    fn progress(
         &self,
-        data: &Bound<'_, PyAny>,
         undo: bool,
         runs: Vec<(usize, Bound<'_, PyBytes>)>,
         group: usize,
         base: &[u8],
         middle: &[u8],
-    ) -> PyResult<()> {
+    ) -> PyResult<ExpectedRows<'_>> {
         if runs
             .iter()
             .map(|(_, ids)| ids.as_bytes())
@@ -274,13 +190,87 @@ impl CheckedEdit {
             .iter()
             .flat_map(|(group, ids)| vertices(*group, ids.as_bytes()));
         self.0
-            .check_progress_iter(
-                &validated_copy(data)?,
+            .progress_rows(
                 undo,
                 written,
                 vertices(group, base),
                 vertices(group, middle),
             )
+            .map_err(diagnostic)
+    }
+}
+
+#[pymethods]
+impl CheckedEdit {
+    fn _matches_structure(
+        &self,
+        data: &Bound<'_, PyAny>,
+        appended: Option<usize>,
+    ) -> PyResult<bool> {
+        let appended = appended.unwrap_or(self.0.additions().len());
+        let Ok(groups) = self.0.groups_at(appended) else {
+            return Ok(false);
+        };
+        matches_structure(data, self.0.snapshot(), groups)
+    }
+
+    fn _check_live(
+        &self,
+        mesh: &Bound<'_, PyAny>,
+        group_count: usize,
+        after: bool,
+        progress: Option<Progress<'_>>,
+    ) -> PyResult<&'static str> {
+        check_live(
+            mesh,
+            self.0.snapshot(),
+            self.expected(after, progress)?,
+            group_count,
+        )
+    }
+
+    fn _check_rows(
+        &self,
+        vertices: &Bound<'_, PyAny>,
+        layer: &Bound<'_, PyAny>,
+        empty: bool,
+        group_count: usize,
+        after: bool,
+        progress: Option<Progress<'_>>,
+    ) -> PyResult<()> {
+        check_rows(
+            vertices,
+            layer,
+            empty,
+            self.expected(after, progress)?,
+            group_count,
+        )
+    }
+
+    fn check_progress(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+    ) -> PyResult<()> {
+        self._check_partial(data, undo, runs, 0, &[], &[])
+    }
+
+    fn _check_partial(
+        &self,
+        data: &Bound<'_, PyAny>,
+        undo: bool,
+        runs: Vec<(usize, Bound<'_, PyBytes>)>,
+        group: usize,
+        base: &[u8],
+        middle: &[u8],
+    ) -> PyResult<()> {
+        let current = validated_copy(data)?;
+        self.0
+            .check_structure(&current, self.0.additions().len())
+            .map_err(diagnostic)?;
+        self.progress(undo, runs, group, base, middle)?
+            .check(&current.weights)
             .map_err(diagnostic)
     }
 
@@ -301,11 +291,24 @@ impl CheckedEdit {
     }
 
     fn check(&self, data: &Bound<'_, PyAny>, after: bool) -> PyResult<()> {
+        let s = self.0.snapshot();
+        let groups = if after {
+            &s.groups
+        } else {
+            self.0.groups_at(0).map_err(diagnostic)?
+        };
+        if matches_snapshot(data, s, groups, after.then_some(&self.0))? {
+            return Ok(());
+        }
         let current = copy(data)?;
         data.py()
             .detach(move || {
                 current.validate()?;
-                self.0.check(&current, after)
+                self.0.check(&current, after)?;
+                Err(Error(
+                    "stale",
+                    "snapshot changed during verification".into(),
+                ))
             })
             .map_err(diagnostic)
     }
@@ -337,113 +340,4 @@ impl CheckedEdit {
             })
             .collect()
     }
-}
-
-// Both readers stage up to 64 KiB per column before copying to array.array.
-const COLUMN_BUFFER_WORDS: usize = (64 * 1024) / WORD_BYTES;
-
-#[derive(Default)]
-struct Column(Vec<PackedWord>);
-
-impl Column {
-    fn push(&mut self, out: &Bound<'_, PyAny>, word: PackedWord) -> PyResult<()> {
-        self.0.push(word);
-        if self.0.len() == COLUMN_BUFFER_WORDS {
-            self.flush(out)?;
-        }
-        Ok(())
-    }
-
-    fn flush(&mut self, out: &Bound<'_, PyAny>) -> PyResult<()> {
-        if !self.0.is_empty() {
-            out.call_method1("frombytes", (self.0.as_flattened(),))?;
-            self.0.clear();
-        }
-        Ok(())
-    }
-}
-
-// Traverse Blender's live rows while attached. Snapshot validation still
-// checks all indices, duplicates and weights after the owned copy.
-#[pyfunction]
-fn _deform_columns(
-    py: Python<'_>,
-    vertices: &Bound<'_, PyAny>,
-    layer: &Bound<'_, PyAny>,
-    offsets: &Bound<'_, PyAny>,
-    groups: &Bound<'_, PyAny>,
-    weights: &Bound<'_, PyAny>,
-) -> PyResult<()> {
-    use pyo3::types::{PyList, PyString};
-    let threading = py.import("threading")?;
-    if !threading
-        .call_method0("current_thread")?
-        .is(&threading.call_method0("main_thread")?)
-    {
-        return Err(diagnostic(Error(
-            "thread",
-            "read memberships on Blender's main thread".into(),
-        )));
-    }
-    let n = vertices.len()?;
-    if n >= i32::MAX as usize {
-        return Err(diagnostic(Error(
-            "shape",
-            "too many vertex offsets for exchange 1".into(),
-        )));
-    }
-    let mut ends = Column::default();
-    let mut ids = Column::default();
-    let mut values = Column::default();
-    let mut scratch = Vec::new();
-    let mut count = 0i32;
-    let mut seen = 0;
-    let row_attr = PyString::intern(py, "groups");
-    let group = PyString::intern(py, "group");
-    let weight = PyString::intern(py, "weight");
-    let index = PyString::intern(py, "index");
-    let items = PyString::intern(py, "items");
-    for (i, v) in vertices.try_iter()?.enumerate() {
-        let v = v?;
-        if i >= n || v.getattr(&index)?.extract::<i64>()? != i as i64 {
-            return Err(diagnostic(Error(
-                "identity",
-                format!("unexpected deform vertex at {i}"),
-            )));
-        }
-        scratch.clear();
-        if layer.is_none() {
-            for pair in v.getattr(&row_attr)?.try_iter()? {
-                let pair = pair?;
-                scratch.push((
-                    pair.getattr(&group)?.extract::<i32>()?,
-                    pair.getattr(&weight)?.extract::<f32>()?,
-                ));
-            }
-        } else {
-            let row = v.get_item(layer)?.call_method0(&items)?;
-            for pair in row.cast::<PyList>()?.iter() {
-                scratch.push(pair.extract::<(i32, f32)>()?);
-            }
-        }
-        scratch.sort_unstable_by_key(|x| x.0);
-        for &(g, w) in &scratch {
-            count = count
-                .checked_add(1)
-                .ok_or_else(|| diagnostic(Error("shape", "too many memberships".into())))?;
-            ids.push(groups, g.to_ne_bytes())?;
-            values.push(weights, w.to_ne_bytes())?;
-        }
-        ends.push(offsets, count.to_ne_bytes())?;
-        seen += 1;
-    }
-    if seen != n {
-        return Err(diagnostic(Error(
-            "identity",
-            "deform vertex count changed while reading mesh".into(),
-        )));
-    }
-    ends.flush(offsets)?;
-    ids.flush(groups)?;
-    values.flush(weights)
 }

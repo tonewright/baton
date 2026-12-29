@@ -4,6 +4,23 @@ Baton handles Blender capture, owned Rust data, checked edits and extension
 packaging. Keep matching, projection, file formats, normalization rules and
 user interaction in the consuming extension.
 
+## Where a change belongs
+
+| Responsibility | Code |
+| --- | --- |
+| Snapshot metadata, geometry, group and weight validation | [Rust core](src/lib.rs) |
+| Approved group prefixes, weight deltas and expected rows during recovery | [Edit](src/edit.rs) |
+| Python exchange columns and bounded comparison | [Buffers](src/python/buffers.rs) |
+| Live reader selection, RNA iteration and sparse packing | [Rows](src/python/rows.rs) |
+| Python types, diagnostics and packed write batches | [PyO3 bridge](src/python.rs) |
+| Build eligibility, Blender layout and Windows copies | [Deform reader](deform/src/lib.rs), [layout](deform/src/layout.rs), [memory](deform/src/memory.rs) |
+| Scene capture, graph boundaries, write journal, ownership and recovery | [Single-file adapter](python/baton.py) |
+
+Keep comparison rules in the core. Readers supply complete rows in vertex
+order. Only an unavailable reader can hand off to RNA before any rows have
+been consumed. Keep layout offsets and Blender addresses inside the deform
+crate. See the [build qualification steps](docs/INTEGRATION.md#native-deform-reader).
+
 ## Local checks
 
 Use Rust 1.95 or later with rustfmt and Clippy. Python 3.11 or later runs

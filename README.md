@@ -45,7 +45,8 @@ pyo3 = { version = "0.30", features = ["abi3-py311"] }
 
 [Register Baton](docs/INTEGRATION.md#embed-baton) in your module and bundle its wheel and
 [baton.py](python/baton.py) in one extension ZIP. Pin the crate and adapter to the same commit.
-To upgrade, rebuild the wheel, replace the adapter and restart Blender.
+To upgrade, include the `deform` crate in the checkout, rebuild the wheel,
+replace the adapter and restart Blender.
 The [exchange and capability versions](docs/TRANSACTIONS.md#compatibility) are unchanged since v0.2.0.
 
 <details>
@@ -90,6 +91,26 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
+[Transaction checks](docs/PERFORMANCE.md#transaction-weight-checks)
+read the live weights without allocating a temporary BMesh. On
+[two Windows x64 builds](docs/INTEGRATION.md#native-deform-reader)
+Baton reads the deform layer directly in Rust. On a 100,000-vertex
+triangle mesh in Blender 5.1.2, median preflight fell from 313 ms with
+streamed RNA to 85 ms with the native reader. Added peak process commit
+stayed below 9.4 MiB. Other builds use streamed RNA. In the
+[comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
+both paths reduced peak memory, but RNA took longer on guarded batches.
+
+For large meshes in Blender's UI or background mode, Baton can copy just
+the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)
+in the Blender 5.1.2 UI, extraction took 93 ms instead of 132 ms and added
+25 MiB of peak commit instead of 144 MiB. This optimization applies to
+initial capture. Edit checks keep their existing graph update boundaries.
+
+On an [already triangulated 100k-vertex mesh](docs/PERFORMANCE.md#authoring-capture-and-verification),
+matching guard checks use at most 64 KiB of numeric scratch. On Blender 5.1.2
+the median check fell from 18.0 to 7.0 ms and capture from 205.8 to 186.7 ms.
+
 Use `adapter.capture(mesh)` to pack group memberships in Rust. Apply and Revert
 [batch distinct weights](docs/CONTRACT.md#writing-distinct-values) while preserving exact f32 values.
 On the [100,000-vertex test mesh](docs/PERFORMANCE.md#single-mesh-measurements) this reduced
@@ -100,7 +121,7 @@ Blender write calls from 186,426 to 17,960. Repeated weights already share a cal
 | 4.5.9 LTS | 1.25 s | 347 MiB |
 | 5.1.2 | 1.33 s | 440 MiB |
 
-[Three-run medians](docs/PERFORMANCE.md#batch-measurements) with the default BMesh reader,
+[Historical three-run medians](docs/PERFORMANCE.md#batch-measurements) with the previous BMesh reader,
 one guarded source and three targets of 50,000 vertices each. Apply includes validation,
 writes and readback. The memory measurement also covers Revert and an interrupted Apply.
 

@@ -1,5 +1,5 @@
 [workspace]
-members = ["example"]
+members = ["example", "deform"]
 default-members = ["."]
 resolver = "3"
 
@@ -9,14 +9,17 @@ description = "Owned Blender mesh and armature snapshots with checked vertex wei
 repository = "https://github.com/tonewright/baton"
 readme = "README.md"
 keywords = ["blender", "skinning", "mesh", "pyo3"]
-version = "0.2.2"
+version = "0.2.3"
 edition = "2024"
 rust-version = "1.95"
 license = "GPL-3.0-or-later"
 publish = false
 
 [features]
-python = ["dep:pyo3"]
+python = ["dep:pyo3", "dep:baton-deform"]
 
 [dependencies]
 pyo3 = { version = "0.30", features = ["abi3-py311"], optional = true }
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+baton-deform = { path = "deform", optional = true }

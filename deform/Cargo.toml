@@ -1,0 +1,11 @@
+[package]
+name = "baton-deform"
+description = "Read-only Blender deform layer access for the Baton Python bridge"
+version = "0.2.3"
+edition = "2024"
+rust-version = "1.95"
+license = "GPL-3.0-or-later"
+publish = false
+
+[target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py311"] }

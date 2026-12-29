@@ -12,11 +12,13 @@ from bl_ext.user_default import baton_probe as probe
 from bl_ext.user_default.baton_probe import baton, native
 
 
-def grid(rig, width, height, levels):
+def grid(rig, width, height, levels, *, triangles=False):
     n = width * height
     data = bpy.data.meshes.new("Grid")
     points = [(i % width, i // width, 0) for i in range(n)]
     faces = [(i, i+1, i+width+1, i+width) for i in range(n-width) if (i+1) % width]
+    if triangles:
+        faces = [t for a, b, c, d in faces for t in ((a, b, c), (c, d, a))]
     data.from_pydata(points, [], faces)
     data.update()
     mesh = bpy.data.objects.new("Grid", data)
@@ -66,12 +68,12 @@ def sample(mesh, adapter):
         data = timed("capture", adapter.capture)(mesh)
         times["capture_cpu"] = thread_time() - start
     plan, times["convert"], times["transfer"] = native.prepare(data)
-    with (patch.object(baton, "capture", timed("recapture", baton.capture)),
+    with (patch.object(adapter, "_check", timed("verification", adapter._check)),
           patch.object(baton, "_write", timed("write", baton._write))):
         start = thread_time()
         timed("apply", adapter.apply)(mesh, plan)
         times["apply_cpu"] = thread_time() - start
-    times["other_apply"] = times["apply"] - times["recapture"] - times["write"]
+    times["other_apply"] = times["apply"] - times["verification"] - times["write"]
     return data, times
 
 
@@ -115,7 +117,8 @@ def partial_write(mesh, original, adapter=probe.adapter):
     last = len(original) - 1
     mask = mesh.vertex_groups["mask"]
     mask.add((last,), 0.5, "REPLACE")
-    with patch.object(baton, "_write") as writer:
+    with (patch.object(baton, "_write") as writer,
+          patch.object(baton.bmesh, "new", side_effect=AssertionError)):
         try:
             adapter.apply(mesh, plan)
         except ValueError as exc:
@@ -143,7 +146,8 @@ def partial_write(mesh, original, adapter=probe.adapter):
                 raise RuntimeError("interrupted inside packed replacements")
         raise AssertionError("expected at least one packed column")
 
-    with patch.object(baton, "_write", interrupt):
+    with (patch.object(baton, "_write", interrupt),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError)):
         try:
             adapter.apply(mesh, plan)
         except ValueError as exc:
@@ -186,7 +190,7 @@ def interrupted_blocks(rig, adapter, refused):
             if blocks != (1 if first else 2):
                 return block(add, group, ids, values, journal)
             if first:
-                assert not journal.runs
+                assert not journal.has_writes()
 
             def write(vertices, value, mode):
                 nonlocal calls
@@ -205,7 +209,9 @@ def interrupted_blocks(rig, adapter, refused):
             return block(write, group, ids, values, journal)
 
         changed = []
-        with patch.object(baton, "_write_block", inject):
+        with (patch.object(baton, "_write_block", inject),
+              patch.object(baton.bmesh, "new", side_effect=AssertionError),
+              patch.object(baton, "_columns", side_effect=AssertionError)):
             refused(code, method, mesh, edit)
         assert calls >= 3
         if conflict:
@@ -236,7 +242,98 @@ def interrupted_blocks(rig, adapter, refused):
     remove_grid(mesh)
 
 
+def transaction_profile(mesh, edit, original):
+    """Compare full columns, streamed RNA and the installed reader."""
+    adapter = baton.Adapter(native)
+    assert adapter._reader is baton._Reader.LIVE
+    readers = [baton._Reader.COLUMNS, baton._Reader.RNA]
+    if edit._check_live(mesh.data, len(mesh.vertex_groups), False, None) == "native":
+        readers.append(baton._Reader.LIVE)
+
+    def measure(name, run):
+        samples = {reader: [] for reader in readers}
+        for i in range(7):
+            for reader in (readers if i % 2 else reversed(readers)):
+                adapter._reader = reader
+                start = perf_counter()
+                run()
+                if i:
+                    samples[reader].append((perf_counter() - start) * 1000)
+        adapter._reader = readers[-1]
+        print("Transaction", name, " / ".join(r.value for r in readers), "median ms",
+              *(round(median(s), 2) for s in samples.values()), flush=True)
+
+    measure("preflight", lambda: adapter.preflight(mesh, edit))
+    for reader in readers:
+        adapter._reader = reader
+        tracemalloc.start()
+        try:
+            adapter.preflight(mesh, edit)
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        print("Transaction preflight", reader.value, "traced peak bytes", peak, flush=True)
+    adapter.apply(mesh, edit)
+    measure("edited", lambda: adapter.preflight(mesh, edit, "revert"))
+    adapter.revert(mesh, edit)
+    write, restore = baton._write, baton._Step.restore
+
+    def interrupt(target, runs, journal):
+        if journal is None:
+            return write(target, runs, journal)
+        write(target, runs[:len(runs)//2], journal)
+        raise RuntimeError("interrupt for recovery profile")
+
+    def recovery(step, completed):
+        assert not completed and step.written.has_writes()
+        measure("journal", lambda: step.check(after=step.undo, journal=step.written))
+        restore(step, completed)
+
+    with (patch.object(baton, "_write", interrupt), patch.object(baton._Step, "restore", recovery)):
+        try:
+            adapter.apply(mesh, edit)
+        except baton.BatchError as exc:
+            assert exc.result.code == "rolled_back" and "interrupt for recovery" in exc.result.cause[1], exc
+        else:
+            raise AssertionError("expected interrupted application")
+    verify(adapter.capture(mesh), original)
+
+
+def authoring(rig):
+    """Time capture and matching checks independently on already split faces."""
+    mesh, original = grid(rig, 400, 250, 131072, triangles=True)
+    adapter = probe.adapter
+    data = adapter.capture(mesh)
+    verify(data, original)
+    mesh.data.calc_loop_triangles()
+    np.testing.assert_array_equal(data["triangles"], baton._read(mesh.data.loop_triangles, "loops", 3))
+    payload = sum(memoryview(v).nbytes for v in data.values() if hasattr(v, "itemsize"))
+    guard = adapter.guard(data)
+    edit = native.prepare(data)[0]
+    adapter.apply(mesh, edit)
+    result = adapter.capture(mesh)
+    verify(result, original[:, [2, 1, 0, 3]])
+    adapter.revert(mesh, edit)
+    guard.check(adapter.capture(mesh))
+    stages = {"capture": lambda: adapter.capture(mesh), "guard": lambda: guard.check(data),
+              "before": lambda: edit.check(data, False), "after": lambda: edit.check(result, True)}
+    timings = {}
+    for name, run in stages.items():
+        run()
+        samples = []
+        for _ in range(7):
+            start = perf_counter()
+            run()
+            samples.append(perf_counter() - start)
+        timings[name] = round(median(samples) * 1000, 3)
+    print("Triangle mesh", len(original), "vertices, numeric bytes", payload,
+          "median ms", timings, flush=True)
+    transaction_profile(mesh, edit, original)
+    remove_grid(mesh)
+
+
 def profile(rig):
+    authoring(rig)
     # Compare one change at a time. Each configuration sees both directions.
     with patch.object(native, "_deform_columns", None):
         fallback = baton.Adapter(native)

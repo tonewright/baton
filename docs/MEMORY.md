@@ -7,15 +7,83 @@ Memory and elapsed time vary with allocator reuse and system load.
 
 ## Choosing a reader
 
-Use `baton.Adapter(native)` when latency matters most. For less temporary
-storage use `baton.Adapter(native, low_memory=True)` and call that instance's
-`capture` and `apply`. Both calls then read vertex groups directly from Blender
-one vertex at a time. This avoids copying the rest of the mesh into a BMesh
-on initial capture, preflight, readback and recovery. No scene-size threshold
-selects a reader automatically. The tradeoff depends on the layers, number of
-live snapshots and available memory.
+Use `baton.Adapter(native)` for faster initial captures. To skip the
+temporary BMesh on initial capture, use `baton.Adapter(native, low_memory=True)`.
+Both configurations [read live rows directly](PERFORMANCE.md#transaction-weight-checks)
+during preflight, guard checks, readback and recovery. The
+[native deform reader](INTEGRATION.md#native-deform-reader) copies up to
+64 KiB of vertex descriptors at once and reuses two row buffers for the
+original bytes and sorted pairs. Scratch depends on the widest row
+and the fixed block limit. It never includes a copy of the topology.
+
+The RNA fallback keeps up to eight pairs of scratch buffers during one
+check. Each pair holds group IDs and weights for one row width, with
+one copy in Python arrays and one in Rust. Reusing the buffers never
+reuses the previous row's values.
+
+## Sparse weight extraction
+
+The default reader uses a smaller BMesh for fresh original captures in
+Object Mode when the mesh has at least 100,000 corners, a
+vertex group and editable object and mesh data without overrides. A graph
+update handler or active Baton transaction disables that path. The corner
+threshold limits the cost of extra graph updates on small meshes. It is
+a performance choice and does not limit the exchange.
+
+In interactive Blender, this path needs a window, an unlocked interface
+and no running render. A modal operator or animation playback in any
+window disables it. The adapter leaves active and selected objects alone
+and does not request an undo step. The host still owns undo for writes.
+Use the direct reader if your capture must avoid temporary Blender IDs.
+
+The adapter creates one temporary mesh with the source vertex count and
+one unlinked object in `bpy.data`. It checks the source and sole destination in the
+overridden context before running Blender's Copy Vertex Groups to Selected
+operator with undo disabled. It checks group names and order before loading
+the temporary BMesh. It explicitly removes the object and mesh before
+packing or on failure. The source and selected scene objects are untouched.
+Blender's operator uses the editable selection as its destination list in
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/editors/object/object_vgroup.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/editors/object/object_vgroup.cc).
+
+If the operator cannot run or the copied palette differs, Baton imports
+the source mesh as usual. A missing deform layer after a successful copy
+triggers a direct read. Evaluated captures, low-memory reads and all edit
+transactions skip the operator. This keeps operator-driven graph
+updates outside the interval between a preflight check and a write.
+
+### Measurements
+
+Run [`--sparse-profile`](INTEGRATION.md#reproduce-the-profiles) on Windows
+x64, adding `--interactive` for the UI measurements. The grid has
+200,000 vertices, two UV maps, custom attributes, Basis
+and 24 other shape keys. Each cell compares the full BMesh input with
+the vertex-only input. Both use the same Rust membership packer.
+
+| Mode | Blender | Median extraction | Added peak commit |
+| --- | --- | ---: | ---: |
+| Interactive | 4.5.9 LTS | 131.03 → 84.96 ms | 172.59 → 27.38 MiB |
+| Interactive | 5.1.2 | 131.88 → 92.57 ms | 143.99 → 25.30 MiB |
+| Background | 4.5.9 LTS | 205.75 → 132.61 ms | 170.79 → 28.63 MiB |
+| Background | 5.1.2 | 203.47 → 151.42 ms | 164.15 → 25.29 MiB |
+
+Timings cover six alternating pairs after a warm-up per reader in the same
+process. Memory uses one fresh process per reader and host. Added peak
+commit subtracts private usage just before extraction from peak commit
+through extraction. If startup masks that peak, the probe also reports the
+private memory increase while both the BMesh and packed columns are live.
+These figures exclude capture of the other columns, plan preparation and
+checked Apply. Compare readers within a row. The UI and background runs
+were recorded separately under different system loads.
+
+The probe checks group IDs, offsets and weights against the dense reference
+and compares their bytes with the direct reader. It checks that the smaller
+BMesh contains no edges, faces, shape keys or custom point vectors. It
+fingerprints the source layers again at the end.
 
 ## Shape-key memory
+
+The following measurements predate direct transaction reads.
 
 On Blender 4.5.9 and 5.1.2, `use_shape_key=False` reads base coordinates
 but still copies every key into a new BMesh. Initializing the BMesh with
@@ -137,7 +205,7 @@ instrumentation. Use [the timing profiles](PERFORMANCE.md) for repeated samples.
   fingerprints the UV, attribute and shape key data before and after the edit.
   For both readers on the 200k keyed mesh, a mask change on the final vertex
   must stop the write. A subsequent interruption inside a packed column must
-  restore all weights and leave the fingerprints unchanged. The direct path
-  fails the test if it requests a BMesh during those operations.
+  restore all weights and leave the fingerprints unchanged. Both configurations
+  fail the test if they request a BMesh during transaction checks.
 - These are synthetic single-target measurements. A host holding a source,
   projection index, preview history or undo stack needs its own measurements.

@@ -34,7 +34,12 @@ script, extension and data directories before launching Blender with factory
 startup, offline mode and automatic script execution disabled. The probe
 has no panel. Look for `Baton live checks passed` once per Blender version.
 
-The [fixture](../tools/live.py) creates a quad, a rig and four groups. Bone
+To run the [interactive checks](../tools/interactive.py), add `--interactive`
+to the last command. Each run opens a separate Blender window, saves a
+synthetic file in the disposable profile, checks undo and recovery, then
+closes that instance. Leave the test window idle.
+
+The [fixture](../tools/fixtures.py) creates a quad, a rig and four groups. Bone
 order is `root, helper, tip`. Group order is `tip, mask, root, helper`.
 On vertex 2 the probe changes the following weights.
 
@@ -111,7 +116,41 @@ Create `baton.Adapter(native)` or
 `baton.Adapter(native, low_memory=True)` once and use that instance for both
 `capture(mesh)` and `apply(mesh, edit)` on the main thread. Use the original
 mesh object in Object Mode. `capture(mesh, evaluated=True)` is for inspection.
+The low-memory option controls initial capture. Transactions always read
+the original mesh directly.
 See [the exact input requirements](CONTRACT.md#identity-and-space).
+
+## Native deform reader
+
+The `python` feature includes the [deform bridge](../deform/src/lib.rs)
+on Windows x64. Keep the `deform` directory with the checkout. The bridge
+builds into the same wheel and requires no separate installation.
+It recognizes these release builds by version, source hash, date and time.
+
+| Blender | Source hash | Build date and time |
+| --- | --- | --- |
+| 4.5.9 LTS | `8bf95cbd38d1` | 2026-04-21 01:33:45 |
+| 5.1.2 | `ec6e62d40fa9` | 2026-05-19 01:37:34 |
+
+Blender's internal layout can change between builds. Before adding a
+build, verify the offsets and lengths in the SDNA of a file written by
+that build. Check the Mesh, ID, CustomData, CustomDataLayer, MDeformVert
+and MDeformWeight definitions and the RNA group accessor. Run the native
+and RNA parity checks, interrupted writes and UI checks on the new host.
+Unlisted builds and builds with incomplete identifying metadata use RNA.
+
+The [layout checks](../deform/src/layout.rs) follow Blender's
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesdna/DNA_meshdata_types.h)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/makesdna/DNA_meshdata_types.h)
+deform arrays. Blender resolves the active layer by adding an offset to
+the type map index in both
+[4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/blenkernel/intern/customdata.cc)
+and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blender/blenkernel/intern/customdata.cc).
+The bridge uses Windows
+[ReadProcessMemory](https://learn.microsoft.com/en-us/windows/win32/api/memoryapi/nf-memoryapi-readprocessmemory)
+only on the current Blender process. Windows checks accessibility.
+The layout checks and synchronous main-thread contract are still required.
+The bridge never writes through a Blender address.
 
 ## Handle failures
 
@@ -122,6 +161,7 @@ the detail. Let unexpected Python exceptions propagate to your error handler.
 | --- | --- |
 | `version`, `contract`, `edit_type`, `guard_type` | Check the adapter, wheel and module identity. Restart Blender after replacing a DLL. |
 | `dtype`, `shape`, `layout` | Fix the producer against the [numeric columns](CONTRACT.md#numeric-columns). |
+| `capture` | Stop the operation. Refresh and inspect the mesh and rig before preparing a new plan. |
 | `mode`, `binding`, `readonly`, `protected` | Fix object state or revise the edit's destinations before trying again. |
 | `stale` | Discard the plan, recapture inputs and repeat review. |
 | `alias` | Use each object and mesh data block only once across targets and sources. |
@@ -144,12 +184,20 @@ Run the modes separately after building the probe. None sets a timing threshold.
 
 ```powershell
 python tools/check.py --profile $env:BLENDER_45 $env:BLENDER_51
+python tools/check.py --sparse-profile $env:BLENDER_45 $env:BLENDER_51
+python tools/check.py --interactive --sparse-profile $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
 
-`--profile` compares Python and native membership packing, then scalar
+`--profile` times [triangle capture and matching checks](PERFORMANCE.md#authoring-capture-and-verification)
+and [transaction weight checks](PERFORMANCE.md#transaction-weight-checks)
+using full columns, streamed RNA and the native deform reader when available.
+It also compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
+`--sparse-profile` isolates [sparse extraction](MEMORY.md#sparse-weight-extraction)
+on the 200k keyed grid with full and vertex-only BMesh inputs. Adding
+`--interactive` runs the profile in Blender's UI event loop.
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.
 `--batch-profile` measures [three targets and one guarded source](PERFORMANCE.md#batch-measurements)

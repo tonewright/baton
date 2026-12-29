@@ -11,7 +11,7 @@ both the BMesh and direct membership readers. All fixtures are synthetic.
 The [runner](../tools/check.py) installs the same ZIP in a fresh profile for
 each Blender version. It creates separate resource, config, script, extension
 and data directories before startup. The probe checks the profile paths,
-module origins, background mode and offline state. It uses factory settings
+module origins, requested UI or background mode and offline state. It uses factory settings
 with automatic script execution disabled.
 
 ## Automated checks
@@ -21,8 +21,10 @@ with automatic script execution disabled.
 | [Rust example](../examples/checked_edit.rs) | Reordered groups, forward and inverse values, stale replay |
 | [Contract](../tests/contract.rs) | Geometry, corner indices, world coordinates, malformed inputs and protected groups |
 | [Recovery](../tests/recovery.rs) | 729 sparse weight transitions against a dense reference, interrupted batches in both directions, malformed rows and write journals |
+| [Windows deform bridge](../deform/src/lib.rs) | Unsupported builds, wrong mesh identity and vertex count, invalid layer index, inaccessible storage and failure after a valid row |
 | [Package](../tools/test_package.py) | ZIP contents, native DLL match, licenses, ABI tag, wheel metadata and RECORD hashes |
 | [Live Blender](../tools/live.py) | Original and evaluated meshes, buffer ownership, packed and scalar batches, preflight, readback and rollback |
+| [Interactive Blender](../tools/interactive.py) | Saved state, selection, temporary IDs, undo and redo, guarded edits and recovery in the UI event loop |
 | [Transactions](../tools/transactions.py) | Three targets, source guards, selection, nested writes, group ownership and conflicts during recovery |
 
 [CI](../.github/workflows/check.yml) runs the Rust, documentation and package
@@ -50,6 +52,26 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   If a selection change interrupts Revert after group removal, recovery
   restores the groups and weights and leaves the selection alone. An
   independent lock change blocks that restoration.
+- **Transaction reads.** With temporary BMesh creation and full weight
+  column construction disabled, both adapter configurations must still
+  check guards, reject changed masks and missing
+  zero weights, verify Apply and Revert and recover interrupted writes.
+  The probe also tests out-of-order vertices, duplicate and invalid groups,
+  nonfinite weights and a missing deform layer. Wide rows exercise
+  buffer reuse, width changes, short reads and interrupted writes.
+- **Native deform reads.** On qualified builds the probe requires native
+  guard and edit checks to succeed against an independently captured
+  RNA reference. It changes entries around a block boundary and at the
+  last vertex, restores a zero in a different storage order and checks
+  both directions. Unknown, incomplete and differently typed build metadata
+  must still pass matching rows through RNA and reject changed ones.
+  The probe rejects another mesh with identical contents, evaluated meshes,
+  excess group counts and off-thread reads.
+- **Reader failures.** The probe injects failures at preflight, readback,
+  journal validation and final verification. It checks the number of write
+  calls, the actual weights, the primary diagnostic, the recovery diagnostic
+  and the per-target status. A failed journal check must block the inverse.
+  A failed final check leaves the result unknown even if the weights match.
 - **Distinct weights.** Both readers interrupt the first block before any
   other writes complete. They also interrupt each of the three passes in a
   later block during Apply and Revert. The probe checks every
@@ -75,6 +97,7 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
 
 Test your extension's undo boundary, file reloads, handlers, additional
 input checks and representative workloads. Evaluated meshes remain read-only.
-The probe does not cover interactive use, production assets or other platforms.
+The interactive probe uses a factory UI and synthetic operators. It does
+not cover production assets, third-party add-ons or other platforms.
 The [coexistence tests](../example/COEXISTENCE.md) use the same Baton revision
 in both modules. See the [release checklist](../RELEASING.md) before distribution.

@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.2.3 — 2026-12-29
+
+- Accelerated [large mesh captures](docs/MEMORY.md#sparse-weight-extraction)
+  in background Blender and the idle UI. Eligible meshes copy only vertices
+  and weights into a temporary BMesh. Triangle-only meshes skip tessellation.
+  Public captures still own their arrays.
+- Removed temporary BMeshes from transaction preflight, source guards,
+  readback, diagnostics and recovery. Matching geometry is compared in
+  bounded blocks and weights are checked one vertex at a time.
+- Enabled [native deform reads](docs/INTEGRATION.md#native-deform-reader)
+  on two Windows x64 release builds of Blender 4.5.9 LTS and 5.1.2.
+  Other builds use streamed RNA. An inconsistent layer or failed native
+  read stops verification and preserves the diagnostic through recovery.
+- In the [comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
+  native capture through checked Revert took 30–42% less time. Both paths
+  reduced peak memory. RNA took 8–64% longer, with the largest cost in
+  guarded batches.
+- [Upgrade](docs/TRANSACTIONS.md#compatibility) by including the new
+  `deform` crate, rebuilding the wheel and replacing the matching adapter.
+  Restart Blender. Exchange 1, the public API and the Python ABI floor are
+  unchanged.
+
 ## 0.2.2 — 2026-12-28
 
 - Reduced peak memory on meshes with shape keys. The default reader skips

@@ -1,7 +1,7 @@
 # Release checklist
 
 Baton is consumed from source. The probe ZIP is a development fixture.
-Both Cargo packages have `publish = false`. The [check workflow](.github/workflows/check.yml)
+All Cargo packages have `publish = false`. The [check workflow](.github/workflows/check.yml)
 only builds and tests.
 
 ## Review a candidate
@@ -23,6 +23,9 @@ only builds and tests.
   versions and record exact versions and outcomes. Run the relevant profiles
   for changes to capture, packing or application. Revisit [coexistence](example/COEXISTENCE.md)
   when changing module registration or imports.
+- For changes to the [deform reader](docs/INTEGRATION.md#native-deform-reader),
+  record the exact build identifiers. Check native and fallback paths,
+  UI recovery and failure handling on each qualified host.
 - Check the reporting route in [SECURITY.md](SECURITY.md) and repository
   description, license, default branch and Actions settings. Confirm the
   public README links and badge after the workflow is on the default branch.
