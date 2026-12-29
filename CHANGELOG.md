@@ -6,7 +6,10 @@
   identifiers are incomplete. Keep failed read diagnostics through recovery.
 - [Read live deform rows in Rust](docs/INTEGRATION.md#native-deform-reader)
   for transaction checks on qualified Windows x64 Blender builds. Other
-  builds keep streamed RNA checks. No change to the exchange format.
+  builds use streamed RNA checks. Both paths reduced peak memory in the
+  [comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022).
+  RNA can take longer than 0.2.2, especially for guarded batches.
+  No change to the exchange format.
 - Removed temporary BMeshes from transaction reads, including diagnostics
   and recovery. The [RNA fallback](docs/PERFORMANCE.md#transaction-weight-checks)
   uses bounded bulk reads on wide rows.

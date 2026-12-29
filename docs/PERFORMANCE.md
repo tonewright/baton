@@ -1,5 +1,72 @@
 # Performance
 
+## Release comparison with 0.2.2
+
+The 0.2.3 candidate (`976c8bf`) was compared with the released source
+(`v0.2.2`, `1a418cf`) on the two [qualified Windows x64 builds](INTEGRATION.md#native-deform-reader).
+The native and RNA columns use the candidate's default capture settings.
+For RNA, a separate build used unrecognized source hashes in the layout
+selector. The probe checked which reader actually ran. The
+[low-memory capture option](MEMORY.md#choosing-a-reader) is independent
+of this choice.
+
+Each cycle captured the original meshes and selection, prepared the edits
+and any source guard, then completed checked Apply and Revert. The probe
+swapped the first two deform groups. The times include write preparation,
+graph updates and verification. A separate interrupted Apply tested recovery.
+
+| Blender | Workload | 0.2.2 | Native | RNA | Native change | RNA change |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4.5.9 LTS | Triangles | 1,421 ms | 830 ms | 1,547 ms | −42% | +8% |
+| 5.1.2 | Triangles | 872 ms | 538 ms | 1,005 ms | −37% | +13% |
+| 4.5.9 LTS | Shape keys | 3,193 ms | 1,982 ms | 3,374 ms | −35% | +8% |
+| 5.1.2 | Shape keys | 3,322 ms | 2,281 ms | 4,157 ms | −30% | +27% |
+| 4.5.9 LTS | Guarded batch | 2,109 ms | 1,448 ms | 3,195 ms | −32% | +61% |
+| 5.1.2 | Guarded batch | 2,545 ms | 1,676 ms | 3,792 ms | −34% | +64% |
+
+Each row used one Blender process, one warm-up per build and all six
+orders of the three packaged adapter and wheel pairs. Times are medians.
+Changes are medians of the six within-round percentage differences against
+0.2.2. Machine load varied, so compare builds within a row. Native cycles
+finished sooner in 35 of 36 pairs, with median main-thread CPU time
+reductions of 28–38% across the six comparisons.
+
+The RNA fallback can take longer than 0.2.2 when a guarded transaction
+rechecks the same weights throughout a batch.
+
+In the idle Blender UI on the triangle grid, median capture times for
+0.2.2, native and RNA were 195, 94 and 105 ms on 4.5.9 LTS, and 111, 72
+and 70 ms on 5.1.2. Standalone preflight took 192, 79 and 253 ms on
+4.5.9 LTS, and 119, 51 and 178 ms on 5.1.2. These measurements ran
+inside the UI event loop and exclude redraw.
+
+The [grid fixture](../tools/large.py) used 100,000 vertices and 336,424
+memberships for triangles. The batch used four 50,000-vertex quad grids,
+one guarded source and three targets. The [shape-key fixture](../tools/memory.py)
+used a 200,000-vertex quad grid with two UV layers, four custom attributes,
+Basis and 24 variations.
+
+| Blender | Workload | 0.2.2 | Native | RNA |
+| --- | --- | ---: | ---: | ---: |
+| 4.5.9 LTS | Triangles | 141 MiB | 54 MiB | 52 MiB |
+| 5.1.2 | Triangles | 126 MiB | 44 MiB | 41 MiB |
+| 4.5.9 LTS | Shape keys | 252 MiB | 84 MiB | 85 MiB |
+| 5.1.2 | Shape keys | 237 MiB | 80 MiB | 80 MiB |
+| 4.5.9 LTS | Guarded batch | 87 MiB | 53 MiB | 51 MiB |
+| 5.1.2 | Guarded batch | 84 MiB | 69 MiB | 75 MiB |
+
+Memory is the Windows process commit peak through interrupted recovery
+minus private usage after setup, before capture. Each cell used a fresh
+process and exceeded its setup peak. On both single-mesh fixtures, the
+native path stayed within the peak reached by the end of planning. The
+guarded batch added less than 3 MiB to that peak on each host. These
+single observations include allocator reuse.
+
+The probe checked captured columns, compared applied
+and restored weights with an independent dense reference, and required a
+stale final target to prevent all writes. An interruption halfway through
+the final target's packed runs required verified recovery in reverse order.
+
 ## Transaction weight checks
 
 The [native deform reader](INTEGRATION.md#native-deform-reader) reads
