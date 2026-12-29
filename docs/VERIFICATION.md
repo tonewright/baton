@@ -51,7 +51,10 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
   must prevent all writes. A replacement object must receive no inverse.
   If a selection change interrupts Revert after group removal, recovery
   restores the groups and weights and leaves the selection alone. An
-  independent lock change blocks that restoration.
+  independent lock change blocks that restoration. A one-step f32 change
+  in an unwritten group blocks the inverse. Throwing and silent inverse
+  failures must both report an unknown target. The packed tests compare
+  partial inverse selections with individual changes in both directions.
 - **Transaction reads.** With temporary BMesh creation and full weight
   column construction disabled, both adapter configurations must still
   check guards, reject changed masks and missing

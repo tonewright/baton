@@ -3,7 +3,10 @@
 # Adapted in December 2026 from stringwright's blender/skins.py for deform-layer and corner reads.
 """Embed beside the consumer's __init__.py. All RNA access is synchronous."""
 from array import array
+from bisect import bisect_left
 from enum import Enum
+from itertools import chain, islice
+from operator import itemgetter
 from typing import NamedTuple
 import threading
 import weakref
@@ -349,6 +352,41 @@ class _Journal:
         else:
             edit._check_partial(state, undo, *self.progress())
 
+    def inverse(self, runs, vertex_count):
+        # Called only after full journal verification. Both directions are
+        # grouped by palette index, but their weight runs need not align.
+        written, group, base, middle = self.progress()
+        prefix = 0
+        parts = []
+        start = 0
+        while start < len(written) or base or middle:
+            index = written[start][0] if start < len(written) else group
+            end = bisect_left(written, (index + 1,), start)
+            lo = bisect_left(runs, (index,))
+            hi = bisect_left(runs, (index + 1,), lo)
+            partial = ()
+            if index == group:
+                partial = base, middle
+                base = middle = b""
+            size = _run_bytes(written, start, end) + sum(map(len, partial))
+            total = _run_bytes(runs, lo, hi)
+            # Verification proved the entire group, including untouched
+            # destinations. For many short runs near completion, filtering
+            # can cost more than replaying the prepared inverse unchanged.
+            if size == total or _prefer_whole_group(hi - lo, total, size):
+                if lo == prefix:
+                    prefix = hi
+                else:
+                    parts.append(map(runs.__getitem__, range(lo, hi)))
+            elif size:
+                ids = (written[i][1] for i in range(start, end))
+                inverse = (runs[i] for i in range(lo, hi))
+                parts.append(_partial_inverse(inverse, chain(ids, partial), vertex_count, size))
+            start = end
+        if prefix == len(runs):
+            return runs
+        return chain(islice(runs, prefix), *parts)
+
     def interrupt(self, group, stage, ids, count):
         # Stages 0, 1 and 2 write the base, middle and tail in order.
         # Count only vertices whose write calls returned before the failure.
@@ -368,6 +406,71 @@ _WRITE_BLOCK_SIZE = 8192
 _MIN_BATCH_SIZE = _WRITE_BLOCK_SIZE // 2
 _MIN_VERTICES_PER_TAIL_CHANGE = 4
 _MIN_NORMAL_F32_BITS = 0x00800000
+# Avoid NumPy setup for short runs of equal weights.
+_ID_BYTES = np.dtype(np.intc).itemsize
+_SHORT_RUN_BYTES = 16 * _ID_BYTES
+_SET_BYTES_PER_ID = 64  # Approximate Python integer and hash table cost.
+# Filtering may hold the previous output while gathering the next one.
+# Keep each temporary ID or weight column within 4 KiB.
+_INVERSE_BLOCK_SIZE = 1024
+
+
+def _run_bytes(runs, start, end):
+    # Both journal and inverse tuples end with packed vertex IDs.
+    rows = islice(runs, end) if not start else map(runs.__getitem__, range(start, end))
+    return sum(map(len, map(itemgetter(-1), rows)))
+
+
+def _prefer_whole_group(run_count, total_bytes, written_bytes):
+    # Only skip filtering for large run lists with at most a quarter
+    # remaining and less than one avoidable destination per inverse run.
+    min_runs = 1024
+    remaining = total_bytes - written_bytes
+    return (run_count >= min_runs and 4 * remaining <= total_bytes
+            and remaining < run_count * _ID_BYTES)
+
+
+def _partial_inverse(runs, chunks, vertex_count, size):
+    # One group at a time. Avoid a mesh-sized mask for a sparse prefix.
+    sparse = vertex_count > _SET_BYTES_PER_ID * (size // _ID_BYTES)
+    touched = set() if sparse else bytearray(vertex_count)
+    mask = None if sparse else np.frombuffer(touched, np.bool_)
+    for raw in chunks:
+        if sparse:
+            touched.update(memoryview(raw).cast("i"))
+        elif len(raw) <= _SHORT_RUN_BYTES:
+            for vertex in memoryview(raw).cast("i"):
+                touched[vertex] = 1
+        else:
+            vertices = np.frombuffer(raw, np.intc)
+            for start in range(0, len(vertices), _INVERSE_BLOCK_SIZE):
+                mask[vertices[start:start + _INVERSE_BLOCK_SIZE]] = True
+    contains = touched.__contains__ if sparse else touched.__getitem__
+    for run in runs:
+        group, value, raw = run
+        if len(raw) <= _SHORT_RUN_BYTES:
+            ids = memoryview(raw).cast("i")
+            count = sum(map(contains, ids))
+            if count == len(ids):
+                yield run
+                continue
+            if not count:
+                continue
+        vertices = np.frombuffer(raw, np.intc)
+        for start in range(0, len(vertices), _INVERSE_BLOCK_SIZE):
+            block = slice(start, start + _INVERSE_BLOCK_SIZE)
+            v = vertices[block]
+            if sparse:
+                keep = np.fromiter(map(contains, memoryview(v)), np.bool_, len(v))
+            else:
+                keep = mask[v]
+            if keep.any():
+                weights = value
+                if isinstance(value, bytes):
+                    # Preserve the exact packed words, including signed zeros.
+                    weights = np.frombuffer(value, np.uint32)[block][keep].tobytes()
+                yield group, weights, v[keep].tobytes()
+
 
 # Match Stage::weight in Rust so recovery can verify each binary prefix.
 _BASE_SCALE = 2.0**9
@@ -851,7 +954,10 @@ class _Step:
             if self.names and not self.undo and self.count:
                 self.resize(False)
             return
-        _write(self.ob, self.inverse, None)
+        inverse = self.inverse
+        if not completed and self.phase == "weights":
+            inverse = self.written.inverse(inverse, len(self.ob.data.vertices))
+        _write(self.ob, inverse, None)
         if self.names and not self.undo:
             self.check(prefix=self.count)
             self.resize(False)

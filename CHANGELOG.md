@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Reduced [interrupted-write recovery](docs/TRANSACTIONS.md#failure-and-recovery)
+  work. Journal verification uses two bits per planned destination and
+  narrows lookups for long journals. After a full live comparison, rollback
+  skips untouched groups and can filter partially written groups by vertex.
+
 - Batched nearby native sparse weight reads on
   [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader).
   Verification checks every fresh row in vertex order. Initial native

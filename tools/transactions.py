@@ -133,6 +133,33 @@ def reader_failures(adapter, fixture, rig, weights):
         else:
             assert not result.recovery
 
+    # The first run removes tip memberships. An unexplained change in a
+    # later root run must block *all* inverse writes. A failed or silent
+    # inverse cannot report verified restoration either.
+    write = baton._write
+    for mode in ("drift", "raise", "silent"):
+        mesh = fixture(rig, 3)
+        plan = native.prepare(adapter.capture(mesh))[0]
+        original = weights(mesh)
+        inverses = []
+
+        def interrupt(ob, runs, journal):
+            if journal is None:
+                inverses.append(list(runs))
+                if mode == "raise":
+                    raise RuntimeError("interrupted inverse")
+                return
+            write(ob, runs[:1], journal)
+            if mode == "drift":
+                ob.vertex_groups["root"].add((10,), 0.75 + 2**-24, "REPLACE")
+            raise RuntimeError("interrupted forward")
+
+        with patch.object(baton, "_write", interrupt):
+            result = failure("rollback_failed", adapter.apply, mesh, plan)
+        assert result.statuses == ("unknown",) and weights(mesh) != original
+        assert len(inverses) == (0 if mode == "drift" else 1)
+        assert result.recovery[0][1] == ("transaction" if mode == "raise" else "stale")
+
 
 def interrupt_at(method, plans, stop, *, guards=(), prefix=None):
     """Interrupt one target and verify the exact reverse order of recovery."""

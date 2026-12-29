@@ -235,8 +235,22 @@ compares its state with the original snapshot and the journal of completed
 writes. For a [partially written block](CONTRACT.md#writing-distinct-values),
 Rust computes the expected intermediate weights from the reviewed plan.
 If a Blender call stopped partway through and the journal cannot
-explain the result, Baton leaves that target alone. It then works backwards
-through completed targets, checking each before restoring it.
+explain the result, Baton leaves that target alone. A change to an
+unwritten destination or an unrelated membership also blocks recovery.
+
+After a match, Baton skips untouched groups and normally selects the
+journaled destinations from the prepared inverse. A vertex at either
+intermediate prefix also needs its entry value restored. Forward and
+inverse runs may have different weight boundaries, so selection uses
+group and vertex IDs. When most of a group with many short runs was
+written, Baton can replay that group's full inverse. The same comparison
+has proved the untouched entries already have their entry values.
+Recovery writes only direct
+replacements and removals. A failed inverse never starts another recovery.
+Completed targets still receive their full inverses in reverse target order.
+Group resizing and ownership checks are unchanged. Baton verifies the
+entire restored state after the graph update and rechecks earlier
+restorations after recovering the remaining targets.
 
 - `rolled_back` means Baton verified the entry state of every started target.
 - `rollback_failed` means at least one target could not be restored or

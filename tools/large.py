@@ -130,10 +130,16 @@ def partial_write(mesh, original, adapter=probe.adapter):
 
     write = baton._write
     calls = []
+    written = {}
 
     def interrupt(target, runs, journal):
         calls.append(1)
         if len(calls) == 2:
+            runs = list(runs)
+            restored = {}
+            for group, _, raw in runs:
+                restored.setdefault(group, []).extend(memoryview(raw).cast("i"))
+            assert {g: sorted(ids) for g, ids in restored.items()} == written
             return write(target, runs, journal)
         for group, values, ids in runs:
             if isinstance(values, bytes):
@@ -141,6 +147,7 @@ def partial_write(mesh, original, adapter=probe.adapter):
                 cut = (len(vertices) // 2) * vertices.itemsize
                 assert 0 < cut < len(ids) == len(values)
                 write(target, [(group, values[:cut], ids[:cut])], journal)
+                written[group] = sorted(vertices[:len(vertices)//2])
                 first = vertices[0]
                 assert target.vertex_groups[group].weight(first) != original[first, group]
                 raise RuntimeError("interrupted inside packed replacements")
@@ -300,7 +307,12 @@ def transaction_profile(mesh, edit, original):
         assert not completed and step.written.has_writes()
         measure("journal", lambda: step.check(after=step.undo, journal=step.written),
                 after=step.undo, journal=step.written)
+        planned = sum(len(raw) for _, _, raw in step.inverse) // np.dtype(np.intc).itemsize
+        written = sum(len(raw) for _, raw in step.written.progress()[0]) // np.dtype(np.intc).itemsize
+        start = perf_counter()
         restore(step, completed)
+        print("Interrupted restore including journal and inverse, ms", round((perf_counter()-start)*1000, 2),
+              "written / planned destinations", written, planned, flush=True)
 
     with (patch.object(baton, "_write", interrupt), patch.object(baton._Step, "restore", recovery)):
         try:

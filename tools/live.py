@@ -260,6 +260,19 @@ def packed_parity():
         assert any(isinstance(w, bytes) and len(w) > 4 for _, w, _ in packed)
         assert any(isinstance(w, float) for _, w, _ in packed)
         assert any(w is None for _, w, _ in packed)
+        # A partial group may have different run boundaries in the inverse.
+        # Compare every prefix, including prefixes inside a run, on both
+        # the dense and sparse selection paths.
+        inverse = plan.packed(not undo)
+        expected = expand(inverse)
+        journal = baton._Journal(plan)
+        restored = {}
+        for group, _, raw in packed:
+            for vertex in memoryview(raw).cast("i"):
+                journal.record(group, array("i", [vertex]).tobytes())
+                restored[group, vertex] = expected[group, vertex]
+                for count in (len(mesh.data.vertices), 100_000):
+                    assert expand(journal.inverse(inverse, count)) == restored
     initial = baton.capture(mesh)
     plan.check_progress(initial, False, [])
     refused("shape", plan.check_progress, initial, False, [(0, b"abc")])
@@ -275,6 +288,35 @@ def packed_parity():
     plan.check_progress(baton.capture(mesh), False, journal)
     inverse = [(g, raw) for g, _, raw in plan.packed(True)]
     plan.check_progress(initial, True, inverse)
+
+    # Mix complete and partial IDs across the write block boundary.
+    n = baton._WRITE_BLOCK_SIZE + 3
+    ids = np.arange(n, dtype=np.intc)
+    values = np.linspace(0, 1, n, dtype=np.float32)
+    values[0] = -0.0
+    runs = [(0, values.tobytes(), ids.tobytes()), (1, None, ids.tobytes())]
+    for stage in range(3):
+        journal = baton._Journal(plan)
+        journal.record(0, ids[:1].tobytes())
+        journal.interrupt(0, stage, memoryview(ids[-3:]), 2)
+        selected = [0, n-3, n-2] if stage == 0 else [0, n-3, n-2, n-1]
+        for count in (n, 100_000):
+            filtered = list(journal.inverse(runs, count))
+            assert all(group == 0 for group, _, _ in filtered)
+            assert b"".join(v for _, v, _ in filtered) == values[selected].tobytes()
+            assert b"".join(raw for _, _, raw in filtered) == ids[selected].tobytes()
+
+    # Late interruption in a group with many short runs can reuse that
+    # verified group, never the following untouched group.
+    runs = [(0, i / 1024, ids[2*i:2*i+2].tobytes()) for i in range(1024)]
+    runs.append((1, None, ids[:1].tobytes()))
+    journal = baton._Journal(plan)
+    journal.record(0, ids[:1024].tobytes())
+    assert list(journal.inverse(runs, n)) == runs[:512]
+    journal.record(0, ids[1024:1536].tobytes())
+    assert list(journal.inverse(runs, n)) == runs[:-1]
+    journal.record(1, ids[:1].tobytes())
+    assert journal.inverse(runs, n) is runs
 
 
 def stale():

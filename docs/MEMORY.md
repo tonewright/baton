@@ -26,6 +26,28 @@ check. Each pair holds group IDs and weights for one row width, with
 one copy in Python arrays and one in Rust. Reusing the buffers never
 reuses the previous row's values.
 
+## Interrupted writes
+
+The adapter prepares both directions before writing. Its journal references
+immutable vertex bytes for finished runs and copies partial IDs on failure.
+An empty journal checks the entry state without allocating progress data.
+For a nonempty journal with `N` planned destinations, Rust holds
+`ceil(N / 4)` bytes for entry, base, middle or complete stages. A long
+journal also builds a temporary index over the sorted changes. It uses
+at most `4 × (floor(N / 16) + 1)` bytes of offsets. The index is dropped
+before the live row comparison. These figures exclude the existing packed
+runs, Python binding arguments and allocator overhead.
+
+After verification the adapter skips untouched groups and reuses complete
+groups from the prepared inverse. A nearly complete group with many
+short runs can also reuse that inverse. Filtering a partial group needs a temporary
+selection mask of one byte per mesh vertex or a set of written IDs when
+that is estimated to be smaller. The set estimate is 64 bytes per ID and
+actual usage depends on the Python allocator. Filtering streams at most
+1,024 IDs and their corresponding values per output block. This trades
+some Python scratch space for fewer Blender calls. No selection data
+is used as evidence for subsequent verification.
+
 ## Sparse weight extraction
 
 ### Captures with dependency graph handlers
