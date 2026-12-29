@@ -284,7 +284,25 @@ def empty_columns():
         keyed = probe.adapter.capture(bare)
     assert keyed["offsets"].tolist() == [0, 0]
     assert not len(keyed["members"]) and not len(keyed["weights"])
+    if hasattr(native, "_capture_deform"):
+        assert native._capture_deform(bare.data, 0) is None
     assert probe.adapter.guard(keyed)._check_live(bare.data) == "rna"
+    # An allocated layer can have zero memberships after the last removal.
+    group = mesh.vertex_groups["tip"]
+    group.add([0], 0., "REPLACE")
+    group.remove([0])
+    handlers = bpy.app.handlers.depsgraph_update_post
+    handlers.append(observe)
+    try:
+        empty = probe.adapter.capture(mesh)
+        assert empty["offsets"].tolist() == [0, 0]
+        probe.adapter.guard(empty).check(baton.capture(mesh, low_memory=True))
+    finally:
+        handlers.remove(observe)
+
+
+def observe(*args):
+    pass
 
 
 def background_weights():
@@ -361,13 +379,11 @@ def background_weights():
             adapter.apply(mesh, plan)
             adapter.revert(mesh, plan)
             for handlers in (bpy.app.handlers.depsgraph_update_pre, bpy.app.handlers.depsgraph_update_post):
-                def observer(*args):
-                    pass
-                handlers.append(observer)
+                handlers.append(observe)
                 try:
                     adapter.capture(mesh)
                 finally:
-                    handlers.remove(observer)
+                    handlers.remove(observe)
         assert scene_state() == initial
         empty = linked(bpy.data.meshes.new("Palette only"))
         empty.data.from_pydata([(0, 0, 0), (1, 0, 0), (1, 1, 0)], [], [(0, 1, 2)])
@@ -438,6 +454,83 @@ def transaction_rows():
         rows[-1].groups.pop()
 
 
+def callback_capture(mesh, reference, qualified):
+    """Ordinary capture with a host observer. Compare against Python RNA."""
+    from types import SimpleNamespace
+
+    adapter = baton.Adapter(native)
+    capture = adapter._capture_deform
+    expected = adapter.guard(reference)
+    original = weights(mesh)
+    for handlers in (bpy.app.handlers.depsgraph_update_pre, bpy.app.handlers.depsgraph_update_post):
+        handlers.append(observe)
+        try:
+            with patch.object(baton, "_copy_weights", side_effect=AssertionError):
+                if qualified:
+                    with (patch.object(baton.bmesh, "new", side_effect=AssertionError),
+                          patch.object(baton, "_columns", side_effect=AssertionError)):
+                        data = adapter.capture(mesh, selection=True)
+                else:
+                    data = adapter.capture(mesh, selection=True)
+                expected.check(data)
+                for key in ("offsets", "members", "weights"):
+                    a, b = memoryview(data[key]), memoryview(reference[key])
+                    assert a.c_contiguous and not a.readonly
+                    assert a.shape == b.shape and a.format == b.format and a.tobytes() == b.tobytes()
+                # Older wheels and unavailable layouts still capture the same rows.
+                for unavailable in (None, lambda *_: None):
+                    with patch.object(adapter, "_capture_deform", unavailable):
+                        expected.check(adapter.capture(mesh))
+                # A failed read must never turn into a successful BMesh retry.
+                with patch.object(adapter, "_capture_deform", side_effect=ValueError("capture", "short read")):
+                    refused("capture", adapter.capture, mesh)
+                with patch.object(adapter, "_capture_deform", return_value=bytearray(4)):
+                    refused("capture", adapter.capture, mesh)
+                plan = native.prepare(data)[0]
+                data["weights"][0] = 0.875
+                assert weights(mesh) == original
+                with patch.object(adapter, "_capture_deform", side_effect=AssertionError):
+                    adapter.capture(mesh, evaluated=True)
+                    with patch.object(baton.threading.main_thread(), baton._BUSY, True, create=True):
+                        expected.check(adapter.capture(mesh))
+                    adapter.preflight(mesh, plan)
+                    adapter.apply(mesh, plan)
+                    adapter.revert(mesh, plan)
+                expected.check(adapter.capture(mesh))
+        finally:
+            handlers.remove(observe)
+    assert weights(mesh) == original
+    if not qualified:
+        return
+    groups = len(mesh.vertex_groups)
+    with patch.object(baton.threading, "current_thread", return_value=object()):
+        refused("thread", capture, mesh.data, groups)
+    evaluated = mesh.evaluated_get(bpy.context.evaluated_depsgraph_get()).data
+    assert evaluated.is_runtime_data and capture(evaluated, groups) is None
+    refused("membership", capture, mesh.data, 0)
+    # Simulate a change between sizing and filling, before reacquiring
+    # any Blender storage. Never expose a truncated or overfull result.
+    class Changed:
+        types = bpy.types
+
+        def __init__(self, change):
+            self.change = change
+            self.first = True
+
+        @property
+        def app(self):
+            if self.first:
+                self.first = False
+                return bpy.app
+            return self.change() or bpy.app
+
+    group = mesh.vertex_groups["mask"]
+    for change in (SimpleNamespace, lambda: group.add([0], 0., "REPLACE"), lambda: group.remove([0])):
+        with patch.dict(sys.modules, bpy=Changed(change)):
+            refused("capture", capture, mesh.data, groups)
+    expected.check(adapter.capture(mesh))
+
+
 def native_transaction_rows():
     from types import SimpleNamespace
 
@@ -464,6 +557,7 @@ def native_transaction_rows():
         ((5, 1, 2), b"ec6e62d40fa9", b"2026-05-19", b"01:37:34"),
     }
     qualified = known and bpy.app.build_type == b"Release" and sys.platform == "win32"
+    callback_capture(mesh, reference, qualified)
     reader = "native" if qualified else "rna"
     assert adapter._reader is baton._Reader.LIVE
     assert guard._check_live(mesh.data) == reader
@@ -484,6 +578,8 @@ def native_transaction_rows():
     for fields in ({"version": (5, 2, 0)}, dict(props, build_hash="unknown"),
                    dict(props, build_type=b"Debug"), dict(props, build_time=b"00:00:00")):
         with patch.dict(sys.modules, bpy=SimpleNamespace(app=SimpleNamespace(**fields))):
+            if hasattr(native, "_capture_deform"):
+                assert native._capture_deform(mesh.data, len(mesh.vertex_groups)) is None
             assert guard._check_live(mesh.data) == "rna"
             extra.remove([last])
             refused("stale", guard._check_live, mesh.data)
@@ -773,7 +869,7 @@ def measure():
         done = time.perf_counter()
         if i:
             samples.append((captured - start, conversion, transfer, done - ready))
-    payload = sum(memoryview(v).nbytes for v in data.values() if isinstance(v, (np.ndarray, array)))
+    payload = sum(memoryview(v).nbytes for v in data.values() if isinstance(v, (np.ndarray, array, memoryview)))
     tracemalloc.start()
     try:
         captured = probe.adapter.capture(mesh)

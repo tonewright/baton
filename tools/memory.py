@@ -132,6 +132,41 @@ def forbid_copy(**kwargs):
     raise AssertionError("direct reader requested a BMesh")
 
 
+def callback_profile(ob, original, verify):
+    """Compare complete captures under the same dependency graph observer."""
+    def observe(*args):
+        pass
+
+    handlers = bpy.app.handlers.depsgraph_update_post
+    handlers.append(observe)
+    try:
+        assert not baton._can_copy_weights(ob)
+        with patch.object(native, "_capture_deform", None, create=True):
+            previous = baton.Adapter(native)
+        current = baton.Adapter(native)
+        gc.collect()
+        report("ready")
+        data = current.capture(ob)
+        report("callback capture")
+        verify(data, original)
+        if not isinstance(data["offsets"], memoryview):
+            print("Callback capture used the compatibility reader", flush=True)
+            return
+        native.read_guard(data).check(previous.capture(ob))
+        del data
+        samples = {previous: [], current: []}
+        for i in range(7):
+            for adapter in ((previous, current) if i % 2 else (current, previous)):
+                tick = perf_counter()
+                adapter.capture(ob)
+                if i:
+                    samples[adapter].append((perf_counter() - tick) * 1000)
+        print("Callback capture BMesh / native median ms",
+              *(round(median(s), 2) for s in samples.values()), flush=True)
+    finally:
+        handlers.remove(observe)
+
+
 def sparse(rig, large, run):
     """Measure extraction alone, before any second reader can affect the peak."""
     ob, original = large["grid"](rig, 500, 400, 262144)
@@ -139,6 +174,10 @@ def sparse(rig, large, run):
     bpy.context.view_layer.update()
     before = fingerprint(ob.data)
     assert baton._can_copy_weights(ob)
+    if run == "sparse-callback":
+        callback_profile(ob, original, large["verify"])
+        assert fingerprint(ob.data) == before
+        return
 
     def read(points, pack=native._deform_columns):
         return baton._memberships(ob.data, False, pack, original=ob if points else None)

@@ -101,7 +101,12 @@ stayed below 9.4 MiB. Other builds use streamed RNA. In the
 [comparison with 0.2.2](docs/PERFORMANCE.md#release-comparison-with-022),
 both paths reduced peak memory, but RNA took longer on guarded batches.
 
-For large meshes in Blender's UI or background mode, Baton can copy just
+When a dependency graph handler is installed, the default adapter can
+[capture sparse weights directly](docs/MEMORY.md#sparse-weight-extraction)
+on the same two Windows builds. Eligible captures need no temporary
+Blender objects, BMesh or copy operator. Other builds keep the BMesh path.
+
+For large meshes without graph handlers, Baton can copy just
 the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)
 in the Blender 5.1.2 UI, extraction took 93 ms instead of 132 ms and added
 25 MiB of peak commit instead of 144 MiB. This optimization applies to

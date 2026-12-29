@@ -61,12 +61,19 @@ No weight pruning, normalization, storage limit or game rule is implied.
 
 ### Capture and copy
 
-`adapter.capture(mesh)` returns Python-owned columns and metadata. The
-default reader uses a temporary BMesh for memberships only. It checks the
-vertex count and indices and frees the BMesh before returning. To avoid a
-BMesh during initial capture as well, use `baton.Adapter(native, low_memory=True)`.
-Both capture readers sort memberships by group and read
-topology from the requested mesh.
+`adapter.capture(mesh)` returns Python-owned columns and metadata. With a
+dependency graph handler installed, the default adapter can read original
+mesh weights directly on [qualified builds](INTEGRATION.md#native-deform-reader).
+The three sparse columns are then writable, non-overlapping memoryviews
+of one Python bytearray. Retaining one view keeps the whole allocation
+alive. Consume the buffer formats above without assuming a concrete
+container type or resizable storage.
+
+The default fallback uses a temporary BMesh for memberships only. It
+checks vertex count and indices and frees the BMesh before returning.
+Use `baton.Adapter(native, low_memory=True)` to request direct RNA on
+every build. All readers sort memberships by group and read topology
+from the requested mesh.
 
 For [eligible UI and background captures](MEMORY.md#sparse-weight-extraction)
 Baton populates the BMesh from a temporary mesh containing only vertices
@@ -81,9 +88,10 @@ coordinates. When every face spans exactly three corners, triangle rows are
 consecutive triples of corner IDs in face order. All other meshes use
 Blender's loop triangles. Both paths return writable, owned columns.
 
-With the matching wheel, the adapter packs sparse rows in Rust on Blender's
-main thread. It sorts one vertex at a time and appends native-endian blocks
-to Python arrays. Temporary output buffers hold up to 64 KiB per column.
+For BMesh and RNA capture with the matching wheel, the adapter packs
+sparse rows in Rust on Blender's main thread. It sorts one vertex at a
+time and appends native-endian blocks to Python arrays. Temporary output
+buffers hold up to 64 KiB per column.
 The module-level `baton.capture` and adapters with a v0.2.0 wheel use the
 Python implementation. Both produce the same writable columns.
 

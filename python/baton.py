@@ -97,6 +97,11 @@ def _idle_ui(context):
                     for window in manager.windows))
 
 
+def _has_graph_handlers():
+    handlers = bpy.app.handlers
+    return bool(handlers.depsgraph_update_pre or handlers.depsgraph_update_post)
+
+
 def _can_copy_weights(ob):
     # Never introduce an operator or a graph update into a transaction
     # or a capture with graph callbacks.
@@ -104,8 +109,7 @@ def _can_copy_weights(ob):
             and len(ob.vertex_groups) > 0 and ob.is_editable and ob.data.is_editable
             and not ob.override_library and not ob.data.override_library
             and not hasattr(threading.main_thread(), _BUSY)
-            and not bpy.app.handlers.depsgraph_update_pre
-            and not bpy.app.handlers.depsgraph_update_post
+            and not _has_graph_handlers()
             and bpy.context.mode == "OBJECT"
             and (bpy.app.background or _idle_ui(bpy.context)))
 
@@ -153,10 +157,27 @@ def _copy_to_target(ob, target):
     return [g.name for g in target.vertex_groups] == [g.name for g in ob.vertex_groups]
 
 
-def _memberships(mesh, low_memory, pack, *, original=None):
+def _deform_views(data, vertices):
+    # One end per vertex after the initial zero, then one ID and one
+    # float32 per membership. Slicing these views never copies payloads.
+    words = memoryview(data).cast("i")
+    end = vertices + 1
+    if words.readonly or len(words) < end or words[0] != 0 or words[vertices] * 2 != len(words) - end:
+        raise ValueError("capture", "inconsistent deform columns")
+    split = end + words[vertices]
+    return words[:end], words[end:split], memoryview(data).cast("f")[split:]
+
+
+def _memberships(mesh, low_memory, pack, *, original=None, capture_deform=None):
     # Includes public captures requested by callbacks during a transaction.
     if low_memory or hasattr(threading.main_thread(), _BUSY):
         return _columns(mesh.vertices, pack=pack)
+    if original is not None and capture_deform is not None and _has_graph_handlers():
+        # A graph callback rules out the copy operator. On qualified builds
+        # read directly into owned offsets, group IDs and float32 values.
+        data = capture_deform(mesh, len(original.vertex_groups))
+        if data is not None:
+            return _deform_views(data, len(mesh.vertices))
     # BMDeformVert.items reads each variable-length row in C. Never write the
     # temporary BMesh back or assume its face/loop order matches the original.
     bm = bmesh.new(use_operators=False)
@@ -216,7 +237,7 @@ class _CheckData(dict):
         raise KeyError(key)
 
 
-def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only):
+def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only, capture_deform):
     # Never carry a caller's evaluated RNA handle across a depsgraph update.
     if refresh:
         _original(ob, "MESH", check_layer=False)
@@ -238,7 +259,8 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only):
     # Finish any graph refresh before collecting metadata and geometry.
     original = ob if refresh and not evaluated and not writing else None
     if not geometry_only:
-        offsets, members, weights = _memberships(mesh, low_memory, pack, original=original)
+        offsets, members, weights = _memberships(mesh, low_memory, pack, original=original,
+                                                capture_deform=capture_deform)
     binding = repr((mod.persistent_uid, mod.use_deform_preserve_volume, mod.use_multi_modifier))
     scene = bpy.context.scene
     ids = tuple(x.session_uid for x in (scene, ob, ob.data, rig, rig.data))
@@ -276,11 +298,11 @@ def _capture(ob, evaluated, writing, low_memory, refresh, pack, geometry_only):
 
 
 def capture(ob, *, evaluated=False, low_memory=False, _writing=False, _refresh=True, _pack=None,
-            _geometry_only=False):
+            _geometry_only=False, _capture_deform=None):
     """Read original base geometry or inspect a modifier result with no write correspondence."""
     _main()
     try:
-        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack, _geometry_only)
+        return _capture(ob, evaluated, _writing, low_memory, _refresh, _pack, _geometry_only, _capture_deform)
     except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
         raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
 
@@ -498,6 +520,7 @@ class Adapter:
         self._edit_type = native.CheckedEdit
         self._low_memory = low_memory
         self._pack = getattr(native, "_deform_columns", None)
+        self._capture_deform = getattr(native, "_capture_deform", None)
         self._reader = _Reader.supported(native)
 
     def _check(self, ob, plan, *, guard=False, after=False, prefix=None, journal=None):
@@ -547,7 +570,8 @@ class Adapter:
         """Capture an owned snapshot for inspection or planning."""
         if selection and evaluated:
             raise ValueError("evaluated", "capture selection on the original mesh")
-        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory, _pack=self._pack)
+        data = capture(ob, evaluated=evaluated, low_memory=self._low_memory, _pack=self._pack,
+                       _capture_deform=self._capture_deform)
         if selection:
             data["selection"] = _selection(ob)
         return data

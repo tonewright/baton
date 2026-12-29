@@ -87,9 +87,44 @@ pub fn visit(
     groups: usize,
     check: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
 ) -> PyResult<Visit> {
+    let Some(base) = layer(mesh, uid, vertices, groups)? else {
+        return Ok(Visit::Unavailable);
+    };
+    read_rows(base, vertices, groups, check)?;
+    Ok(Visit::Complete)
+}
+
+/// Count memberships for an owned capture, without reading the weight payload.
+/// Only the size crosses the allocation boundary. Visit reopens the layer.
+pub fn membership_count(
+    mesh: &Bound<'_, PyAny>,
+    uid: u64,
+    vertices: usize,
+    groups: usize,
+) -> PyResult<Option<usize>> {
+    let Some(base) = layer(mesh, uid, vertices, groups)? else {
+        return Ok(None);
+    };
+    let mut total = 0usize;
+    descriptors(base, vertices, groups, |_, _, len| {
+        total += len;
+        if total > i32::MAX as usize {
+            return Err(PyValueError::new_err(("shape", "too many memberships")));
+        }
+        Ok(())
+    })?;
+    Ok(Some(total))
+}
+
+fn layer(
+    mesh: &Bound<'_, PyAny>,
+    uid: u64,
+    vertices: usize,
+    groups: usize,
+) -> PyResult<Option<Address>> {
     let bpy = mesh.py().import("bpy")?;
     let Some(layout) = release(&bpy.getattr("app")?)? else {
-        return Ok(Visit::Unavailable);
+        return Ok(None);
     };
     if !mesh.get_type().is(&bpy.getattr("types")?.getattr("Mesh")?)
         || mesh.getattr("is_evaluated")?.is_truthy()?
@@ -101,26 +136,19 @@ pub fn visit(
     }
     // Keep the mesh alive. No more Python calls until the last row or error.
     let ptr = Address::new::<usize>(mesh.call_method0("as_pointer")?.extract()?)?;
-    let Some(base) = layout.deform_layer(ptr, uid, vertices)? else {
-        return Ok(Visit::Unavailable);
-    };
-    read_rows(base, vertices, groups, check)?;
-    Ok(Visit::Complete)
+    Ok(layout.deform_layer(ptr, uid, vertices)?)
 }
 
-fn read_rows(
+fn descriptors(
     base: Address,
     vertices: usize,
     groups: usize,
-    mut check: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
+    mut accept: impl FnMut(usize, Option<Address>, usize) -> PyResult<()>,
 ) -> PyResult<()> {
     // MDeformVert is { MDeformWeight *dw, int totweight, int flag }.
     const VERT: usize = 16;
-    const WEIGHT: usize = 8;
     const BLOCK: usize = 64 * 1024 / VERT;
     let mut block = vec![0; vertices.min(BLOCK) * VERT];
-    let mut bytes = Vec::new();
-    let mut row = Vec::new();
     for start in (0..vertices).step_by(BLOCK) {
         let chunk = &mut block[..(vertices - start).min(BLOCK) * VERT];
         base.read(start * VERT, chunk)?;
@@ -132,31 +160,46 @@ fn read_rows(
                     "invalid deform row length",
                 )));
             }
-            row.clear();
-            if len > 0 {
-                let storage = Address::field::<i32>(vertex, 0)?;
-                let len = len as usize;
-                let size = len * WEIGHT;
-                bytes
-                    .try_reserve(size.saturating_sub(bytes.len()))
-                    .map_err(|_| PyMemoryError::new_err("deform row bytes"))?;
-                row.try_reserve(len)
-                    .map_err(|_| PyMemoryError::new_err("deform row values"))?;
-                bytes.resize(size, 0);
-                storage.read(0, &mut bytes)?;
-                row.extend(
-                    bytes
-                        .as_chunks::<WEIGHT>()
-                        .0
-                        .iter()
-                        .map(|w| (int(w, 0), f32::from_bits(int(w, 4) as u32))),
-                );
-                row.sort_unstable_by_key(|x| x.0);
-            }
-            check(start + j, &row)?;
+            let storage = (len > 0)
+                .then(|| Address::field::<i32>(vertex, 0))
+                .transpose()?;
+            accept(start + j, storage, len as usize)?;
         }
     }
     Ok(())
+}
+
+fn read_rows(
+    base: Address,
+    vertices: usize,
+    groups: usize,
+    mut check: impl FnMut(usize, &[(i32, f32)]) -> PyResult<()>,
+) -> PyResult<()> {
+    const WEIGHT: usize = 8;
+    let mut bytes = Vec::new();
+    let mut row = Vec::new();
+    descriptors(base, vertices, groups, |i, storage, len| {
+        row.clear();
+        if let Some(storage) = storage {
+            let size = len * WEIGHT;
+            bytes
+                .try_reserve(size.saturating_sub(bytes.len()))
+                .map_err(|_| PyMemoryError::new_err("deform row bytes"))?;
+            row.try_reserve(len)
+                .map_err(|_| PyMemoryError::new_err("deform row values"))?;
+            bytes.resize(size, 0);
+            storage.read(0, &mut bytes)?;
+            row.extend(
+                bytes
+                    .as_chunks::<WEIGHT>()
+                    .0
+                    .iter()
+                    .map(|w| (int(w, 0), f32::from_bits(int(w, 4) as u32))),
+            );
+            row.sort_unstable_by_key(|x| x.0);
+        }
+        check(i, &row)
+    })
 }
 
 #[cfg(test)]

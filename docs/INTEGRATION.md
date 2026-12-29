@@ -137,7 +137,11 @@ build, verify the offsets and lengths in the SDNA of a file written by
 that build. Check the Mesh, ID, CustomData, CustomDataLayer, MDeformVert
 and MDeformWeight definitions and the RNA group accessor. Run the native
 and RNA parity checks, interrupted writes and UI checks on the new host.
-Unlisted builds and builds with incomplete identifying metadata use RNA.
+Unlisted builds and builds with incomplete identifying metadata use RNA
+for transaction checks. Ordinary captures with dependency graph handlers
+use the [existing BMesh fallback](MEMORY.md#sparse-weight-extraction)
+on those builds. To enable direct capture, update both the vendored
+adapter and the consumer's wheel. No callback changes are required.
 
 The [layout checks](../deform/src/layout.rs) follow Blender's
 [4.5.9](https://raw.githubusercontent.com/blender/blender/v4.5.9/source/blender/makesdna/DNA_meshdata_types.h)
@@ -196,7 +200,8 @@ using full columns, streamed RNA and the native deform reader when available.
 It also compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
 `--sparse-profile` isolates [sparse extraction](MEMORY.md#sparse-weight-extraction)
-on the 200k keyed grid with full and vertex-only BMesh inputs. Adding
+on the 200k keyed grid with full and vertex-only BMesh inputs. It also
+compares complete captures under a dependency graph observer. Adding
 `--interactive` runs the profile in Blender's UI event loop.
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.

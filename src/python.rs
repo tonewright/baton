@@ -81,6 +81,8 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add("GROUP_PLANS", 1)?;
     module.add("COORDINATED_EDITS", 1)?;
     module.add_function(wrap_pyfunction!(rows::_deform_columns, module)?)?;
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    module.add_function(wrap_pyfunction!(rows::_capture_deform, module)?)?;
     module.add_class::<ReadGuard>()?;
     module.add_function(wrap_pyfunction!(read_guard, module)?)?;
     module.add_class::<CheckedEdit>()

@@ -57,6 +57,71 @@ pub(super) fn _deform_columns(
     values.flush(weights)
 }
 
+// The three writable Exchange 1 columns share one exactly sized Python
+// allocation. No Python calls or buffer growth while visiting live rows.
+#[cfg(all(windows, target_arch = "x86_64"))]
+#[pyfunction]
+pub(super) fn _capture_deform<'py>(
+    mesh: &Bound<'py, PyAny>,
+    groups: usize,
+) -> PyResult<Option<Bound<'py, pyo3::types::PyByteArray>>> {
+    use super::WORD_BYTES;
+    use baton_deform::{Visit, membership_count, visit};
+    use pyo3::types::PyByteArray;
+
+    let py = mesh.py();
+    main_thread(py)?;
+    // A modifier result may be a runtime mesh with its own session UID
+    // and is_evaluated == false. Leave runtime data to the existing reader.
+    if mesh.getattr("is_runtime_data")?.is_truthy()? {
+        return Ok(None);
+    }
+    let vertices = mesh.getattr("vertices")?.len()?;
+    check_count(vertices)?;
+    let uid = mesh.getattr("session_uid")?.extract()?;
+    if uid == 0 {
+        return Ok(None);
+    }
+    let Some(count) = membership_count(mesh, uid, vertices, groups)? else {
+        return Ok(None);
+    };
+    // Both counts fit i32 and this reader only builds on 64-bit Windows.
+    let ends = (vertices + 1) * WORD_BYTES;
+    let size = count * WORD_BYTES;
+    let changed = || {
+        diagnostic(Error(
+            "capture",
+            "deform layer changed during capture".into(),
+        ))
+    };
+    PyByteArray::new_with(py, ends + 2 * size, |data| {
+        let (offsets, values) = data.split_at_mut(ends);
+        let (members, weights) = values.split_at_mut(size);
+        let mut used = 0;
+        // The size pass is only an allocation hint. Recheck identity and
+        // bounds, and publish nothing if the layer vanishes or changes size.
+        let result = visit(mesh, uid, vertices, groups, |i, row| {
+            if row.len() > count - used {
+                return Err(changed());
+            }
+            for &(group, weight) in row {
+                let at = used * WORD_BYTES;
+                members[at..at + WORD_BYTES].copy_from_slice(&group.to_ne_bytes());
+                weights[at..at + WORD_BYTES].copy_from_slice(&weight.to_ne_bytes());
+                used += 1;
+            }
+            let at = (i + 1) * WORD_BYTES;
+            offsets[at..at + WORD_BYTES].copy_from_slice(&(used as i32).to_ne_bytes());
+            Ok(())
+        })?;
+        if matches!(result, Visit::Unavailable) || used != count {
+            return Err(changed());
+        }
+        Ok(())
+    })
+    .map(Some)
+}
+
 // A successful return always means that every expected row was checked.
 // The reader name is for the qualification probe. Only an unavailable
 // native reader can fall through, before consuming any of the cursor.
@@ -152,7 +217,10 @@ fn main_thread(py: Python<'_>) -> PyResult<()> {
 
 fn row_count(py: Python<'_>, vertices: &Bound<'_, PyAny>) -> PyResult<usize> {
     main_thread(py)?;
-    let n = vertices.len()?;
+    check_count(vertices.len()?)
+}
+
+fn check_count(n: usize) -> PyResult<usize> {
     if n >= i32::MAX as usize {
         return Err(diagnostic(Error(
             "shape",

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Accelerated ordinary original-mesh capture with dependency graph handlers
+  on the [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader).
+  The default adapter writes sorted sparse rows directly into owned
+  Exchange 1 buffers. Existing wheels, unrecognized builds and evaluated
+  captures keep their previous readers. Transaction checks remain separate.
+
 ## 0.2.3 — 2026-12-29
 
 - Accelerated [large mesh captures](docs/MEMORY.md#sparse-weight-extraction)

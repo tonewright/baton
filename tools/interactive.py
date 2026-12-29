@@ -76,6 +76,18 @@ def exercise():
             assert expected[field].tobytes() == data[field].tobytes()
         native.read_guard(expected).check(data)
         assert state() == initial
+
+        def observe(*args):
+            pass
+
+        handlers = bpy.app.handlers.depsgraph_update_post
+        handlers.append(observe)
+        try:
+            with patch.object(baton, "_copy_weights", side_effect=AssertionError):
+                native.read_guard(expected).check(probe.adapter.capture(source))
+            assert state() == initial
+        finally:
+            handlers.remove(observe)
         yield  # Check again after queued notifications and redraw.
         assert state() == initial
         assert before == (weights(source), weights(other), source.vertex_groups.active_index)

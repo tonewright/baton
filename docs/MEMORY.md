@@ -23,6 +23,44 @@ reuses the previous row's values.
 
 ## Sparse weight extraction
 
+### Captures with dependency graph handlers
+
+The default adapter checks for pre- or post-update handlers after its
+normal graph refresh. On [qualified builds](INTEGRATION.md#native-deform-reader)
+with the matching wheel it reads the original mesh directly. This path
+creates no Blender IDs, BMesh, extra graph update or undo step.
+
+The reader counts memberships in blocks of vertex descriptors, allocates
+exactly `4 × (vertices + 1) + 8 × memberships` payload bytes and reopens
+the layer. It checks identity and layout again before reading and sorting
+each row into the three [owned columns](CONTRACT.md#capture-and-copy).
+The count pass reads no weight payload. No Blender address survives the
+allocation boundary. Only the current block and row scratch are needed
+in addition to the output.
+
+An older wheel, unknown build, runtime mesh or initially missing deform
+layer keeps the usual BMesh path. An inconsistent layer, failed read,
+lost eligibility after sizing or mismatched total aborts capture.
+Evaluated inspection, explicit low-memory mode and calls during a
+transaction keep their existing readers. The standalone `baton.capture`
+function has no wheel and retains its previous behavior.
+
+The [sparse profile](INTEGRATION.md#reproduce-the-profiles) also compares
+complete captures of a 200,000-vertex grid with 24 non-Basis keys and
+a post-update handler. Disabling just the new capability exercises the
+previous full BMesh reader. One warm-up and six alternating measurements
+per reader gave these background medians on Windows x64.
+
+| Blender | Full BMesh | Direct capture |
+| --- | ---: | ---: |
+| 4.5.9 LTS | 425 ms | 180 ms |
+| 5.1.2 | 278 ms | 146 ms |
+
+These are whole snapshot times. The measurements below isolate the sparse
+stage with no graph handlers.
+
+### Captures without dependency graph handlers
+
 The default reader uses a smaller BMesh for fresh original captures in
 Object Mode when the mesh has at least 100,000 corners, a
 vertex group and editable object and mesh data without overrides. A graph
