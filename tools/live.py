@@ -1,6 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Background integration test. Everything comes from the installed extension."""
-import os
 from array import array
 from pathlib import Path
 import runpy
@@ -15,15 +14,9 @@ import numpy as np
 from bl_ext.user_default import baton_probe as probe
 from bl_ext.user_default.baton_probe import baton, native
 
-home = Path(os.environ["BLENDER_USER_RESOURCES"]).resolve()
-if not __debug__ or not bpy.app.background or bpy.app.online_access or home != Path.cwd():
-    raise RuntimeError("expected isolated offline background Blender with assertions")
-for module in (probe, baton, native):
-    assert Path(module.__file__).resolve().is_relative_to(home), module.__file__
-for kind in ("CONFIG", "SCRIPTS", "EXTENSIONS", "DATAFILES"):
-    assert Path(bpy.utils.user_resource(kind)).resolve().is_relative_to(home)
-print("Probe", bpy.app.version_string, sys.version.split()[0], np.__version__)
-probe.register()
+fixtures = runpy.run_path(str(Path(__file__).with_name("fixtures.py")))
+home = fixtures["initialize"](background=True)
+linked, armature, fixture, weights = (fixtures[name] for name in ("linked", "armature", "fixture", "weights"))
 
 
 def refused(code, fn, *args, **kwargs):
@@ -33,51 +26,6 @@ def refused(code, fn, *args, **kwargs):
         assert len(exc.args) == 2 and exc.args[0] == code and exc.args[1], exc
     else:
         raise AssertionError(f"expected {code}")
-
-
-def linked(data):
-    ob = bpy.data.objects.new(data.name, data)
-    bpy.context.collection.objects.link(ob)
-    return ob
-
-
-def armature():
-    rig = linked(bpy.data.armatures.new("TestRig"))
-    bpy.context.view_layer.objects.active = rig
-    bpy.ops.object.mode_set(mode="EDIT")
-    parent = None
-    for i, name in enumerate(("root", "helper", "tip")):
-        bone = rig.data.edit_bones.new(name)
-        bone.head, bone.tail = (0, 0, i), (0, 0, i+1)
-        bone.parent = parent
-        bone.use_deform = i != 1
-        parent = bone
-    bpy.ops.object.mode_set(mode="OBJECT")
-    return rig
-
-
-def fixture(rig, count=1):
-    mesh = bpy.data.meshes.new("Quads")
-    points = [(x+2*i, y, 0) for i in range(count) for x, y in ((1, 0), (1, 1), (0, 1), (0, 0))]
-    mesh.from_pydata(points, [], [(i+3, i, i+1, i+2) for i in range(0, len(points), 4)])
-    mesh.update()
-    ob = linked(mesh)
-    ob.location = (2, 4, 6)
-    ob.scale = (2, 1, 1)
-    ob.modifiers.new("Skin", "ARMATURE").object = rig
-    tip, mask, root, helper = [ob.vertex_groups.new(name=n) for n in ("tip", "mask", "root", "helper")]
-    mask.add(list(range(len(points))), 0.125, "REPLACE")
-    helper.add([1], 0.25, "REPLACE")
-    root.add(list(range(0, len(points), 4)), 1.0, "REPLACE")
-    tip.add(list(range(1, len(points), 4)), 1.0, "REPLACE")
-    root.add(list(range(2, len(points), 4)), 0.75, "REPLACE")
-    tip.add(list(range(2, len(points), 4)), 0.25, "REPLACE")
-    tip.add([3], 0., "REPLACE")
-    return ob
-
-
-def weights(ob):
-    return [{ob.vertex_groups[g.group].name: g.weight for g in v.groups} for v in ob.data.vertices]
 
 
 scene = bpy.context.scene
@@ -366,8 +314,18 @@ def background_weights():
     assert not baton._can_copy_weights(mesh)
     with patch.object(baton, "_COPY_MIN_CORNERS", 0):
         assert baton._can_copy_weights(mesh)
-        with patch.object(baton, "bpy", SimpleNamespace(app=SimpleNamespace(background=False))):
-            assert not baton._can_copy_weights(mesh)
+        idle = SimpleNamespace(modal_operators=[], screen=SimpleNamespace(is_animation_playing=False))
+        manager = SimpleNamespace(is_interface_locked=False, windows=[idle])
+        context = SimpleNamespace(window=idle, window_manager=manager, mode="OBJECT")
+        app = SimpleNamespace(background=False, handlers=bpy.app.handlers, is_job_running=Mock(return_value=False))
+        with patch.object(baton, "bpy", SimpleNamespace(app=app, context=context)):
+            assert baton._can_copy_weights(mesh)
+            for owner, name, value in ((context, "window", None), (manager, "is_interface_locked", True),
+                                       (app.is_job_running, "return_value", True),
+                                       (idle.screen, "is_animation_playing", True),
+                                       (manager, "windows", [idle, SimpleNamespace(modal_operators=[object()])])):
+                with patch.object(owner, name, value):
+                    assert not baton._can_copy_weights(mesh)
         with patch.object(baton, "_copy_weights", wraps=baton._copy_weights) as copy:
             data = adapter.capture(mesh)
             copy.assert_called_once()

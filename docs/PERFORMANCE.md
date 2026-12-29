@@ -7,7 +7,7 @@ The [profile command](INTEGRATION.md#reproduce-the-profiles) includes a
 The probe checks corner triples against Blender, compares both weight states
 with a dense reference and rechecks the original after Revert.
 
-These measurements predate [vertex-only background extraction](MEMORY.md#background-weight-extraction).
+These measurements predate [vertex-only extraction](MEMORY.md#sparse-weight-extraction).
 They show elapsed milliseconds on Windows x64, **v0.2.2 → a21b35f**.
 Both native modules and their adapters ran in one process per Blender
 version. Each stage had one warm-up and 12 timed pairs, alternating which

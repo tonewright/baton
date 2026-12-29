@@ -90,10 +90,10 @@ restores the weights and leaves those groups in place.
 
 ## Performance
 
-For large meshes in background Blender, Baton can copy just the vertex
-weights into a temporary mesh. On the [200k-vertex test](docs/MEMORY.md#background-weight-extraction)
-in Blender 5.1.2, extraction took 151 ms instead of 203 ms and added
-25 MiB of peak commit instead of 164 MiB. This optimization applies to
+For large meshes in Blender's UI or background mode, Baton can copy just
+the vertices and weights into a temporary BMesh. On the [200k-vertex test](docs/MEMORY.md#sparse-weight-extraction)
+in the Blender 5.1.2 UI, extraction took 93 ms instead of 132 ms and added
+25 MiB of peak commit instead of 144 MiB. This optimization applies to
 initial capture. Edit checks keep their existing graph update boundaries.
 
 On an [already triangulated 100k-vertex mesh](docs/PERFORMANCE.md#authoring-capture-and-verification),

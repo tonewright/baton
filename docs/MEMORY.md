@@ -14,14 +14,20 @@ one vertex at a time. This avoids copying the rest of the mesh into a BMesh
 on initial capture, preflight, readback and recovery. The direct reader
 always uses the original vertex collections, regardless of scene size.
 
-## Background weight extraction
+## Sparse weight extraction
 
 The default reader uses a smaller BMesh for fresh original captures in
-background Object Mode when the mesh has at least 100,000 corners, a
+Object Mode when the mesh has at least 100,000 corners, a
 vertex group and editable object and mesh data without overrides. A graph
 update handler or active Baton transaction disables that path. The corner
 threshold limits the cost of extra graph updates on small meshes. It is
 a performance choice and does not limit the exchange.
+
+In interactive Blender, this path needs a window, an unlocked interface
+and no running render. A modal operator or animation playback in any
+window disables it. The adapter leaves active and selected objects alone
+and does not request an undo step. The host still owns undo for writes.
+Use the direct reader if your capture must avoid temporary Blender IDs.
 
 The adapter creates one temporary mesh with the source vertex count and
 one unlinked object in `bpy.data`. It checks the source and sole destination in the
@@ -35,27 +41,33 @@ and [5.1.2](https://raw.githubusercontent.com/blender/blender/v5.1.2/source/blen
 
 If the operator cannot run or the copied palette differs, Baton imports
 the source mesh as usual. A missing deform layer after a successful copy
-triggers a direct read. Interactive and evaluated captures and all edit
+triggers a direct read. Evaluated captures, low-memory reads and all edit
 transactions retain their original paths. This keeps operator-driven graph
 updates outside the interval between a preflight check and a write.
 
 ### Measurements
 
 Run [`--sparse-profile`](INTEGRATION.md#reproduce-the-profiles) on Windows
-x64. The grid has 200,000 vertices, two UV maps, custom attributes, Basis
+x64, adding `--interactive` for the UI measurements. The grid has
+200,000 vertices, two UV maps, custom attributes, Basis
 and 24 other shape keys. Each cell compares the full BMesh input with
 the vertex-only input. Both use the same Rust membership packer.
 
-| Blender | Median extraction | Added peak commit |
-| --- | ---: | ---: |
-| 4.5.9 LTS | 205.75 → 132.61 ms | 170.79 → 28.63 MiB |
-| 5.1.2 | 203.47 → 151.42 ms | 164.15 → 25.29 MiB |
+| Mode | Blender | Median extraction | Added peak commit |
+| --- | --- | ---: | ---: |
+| Interactive | 4.5.9 LTS | 131.03 → 84.96 ms | 172.59 → 27.38 MiB |
+| Interactive | 5.1.2 | 131.88 → 92.57 ms | 143.99 → 25.30 MiB |
+| Background | 4.5.9 LTS | 205.75 → 132.61 ms | 170.79 → 28.63 MiB |
+| Background | 5.1.2 | 203.47 → 151.42 ms | 164.15 → 25.29 MiB |
 
 Timings cover six alternating pairs after a warm-up per reader in the same
 process. Memory uses one fresh process per reader and host. Added peak
 commit subtracts private usage just before extraction from peak commit
-through extraction. These figures exclude capture of the other columns,
-plan preparation and checked Apply. Allocator reuse and system load vary.
+through extraction. If startup masks that peak, the probe also reports the
+private memory increase while both the BMesh and packed columns are live.
+These figures exclude capture of the other columns, plan preparation and
+checked Apply. Compare readers within a row. The UI and background runs
+were recorded separately under different system loads.
 
 The probe checks group IDs, offsets and weights against the dense reference
 and compares their bytes with the direct reader. It checks that the smaller

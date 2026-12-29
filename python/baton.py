@@ -87,16 +87,26 @@ def _python_columns(vertices, layer, offsets, members, weights):
 _COPY_MIN_CORNERS = 100_000
 
 
+def _idle_ui(context):
+    # The temporary IDs live in the shared file even across windows.
+    manager = context.window_manager
+    return (context.window is not None and not manager.is_interface_locked
+            and not bpy.app.is_job_running("RENDER")
+            and all(not window.modal_operators and not window.screen.is_animation_playing
+                    for window in manager.windows))
+
+
 def _can_copy_weights(ob):
-    # Never introduce an operator or a graph update into a transaction,
-    # interactive session, or capture with graph callbacks.
-    return (bpy.app.background and len(ob.data.loops) >= _COPY_MIN_CORNERS
+    # Never introduce an operator or a graph update into a transaction
+    # or a capture with graph callbacks.
+    return (len(ob.data.loops) >= _COPY_MIN_CORNERS
             and len(ob.vertex_groups) > 0 and ob.is_editable and ob.data.is_editable
             and not ob.override_library and not ob.data.override_library
             and not hasattr(threading.main_thread(), _BUSY)
             and not bpy.app.handlers.depsgraph_update_pre
             and not bpy.app.handlers.depsgraph_update_post
-            and bpy.context.mode == "OBJECT")
+            and bpy.context.mode == "OBJECT"
+            and (bpy.app.background or _idle_ui(bpy.context)))
 
 
 def _copy_weights(bm, ob):
@@ -129,6 +139,7 @@ def _copy_to_target(ob, target):
                                selected_editable_objects=[target]):
         copy = bpy.ops.object.vertex_group_copy_to_selected
         if (context.object != ob or context.active_object != ob
+                or list(context.selected_objects) != [target]
                 or list(context.selected_editable_objects) != [target] or not copy.poll()):
             return False
         try:

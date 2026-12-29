@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Native process counters in an isolated Windows Blender. Invoked by live.py."""
+"""Native process counters in an isolated Windows Blender."""
 import ctypes as ct
 from ctypes import wintypes
 import gc
@@ -140,8 +140,8 @@ def sparse(rig, large, run):
     before = fingerprint(ob.data)
     assert baton._can_copy_weights(ob)
 
-    def read(points):
-        return baton._memberships(ob.data, False, native._deform_columns, original=ob if points else None)
+    def read(points, pack=native._deform_columns):
+        return baton._memberships(ob.data, False, pack, original=ob if points else None)
 
     copy_weights = baton._copy_weights
 
@@ -152,13 +152,23 @@ def sparse(rig, large, run):
         assert not len(bm.verts.layers.shape) and not len(bm.verts.layers.float_vector)
         return copied
 
+    # UI startup can set a higher peak than the entire extraction. Also
+    # sample while both the input BMesh and output columns are still live.
+    def measured_pack(*args):
+        nonlocal packed
+        native._deform_columns(*args)
+        packed = counters()
+
     points = run == "sparse-points"
+    packed = None
     gc.collect()
     ready = report("ready")
     with patch.object(baton, "_copy_weights", wraps=checked_copy) as copy:
-        rows = read(points)
+        rows = read(points, measured_pack)
         assert copy.call_count == int(points)
     end = report("extracted")
+    print(run, "private above ready at pack completion MiB",
+          round((packed.private - ready.private) / 2**20, 2), flush=True)
     delta = (end.peak_pagefile - ready.private) / 2**20
     print(run, "peak commit above ready MiB",
           round(delta, 2) if end.peak_pagefile > ready.peak_pagefile else "masked by setup", flush=True)

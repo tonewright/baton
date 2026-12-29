@@ -34,7 +34,12 @@ script, extension and data directories before launching Blender with factory
 startup, offline mode and automatic script execution disabled. The probe
 has no panel. Look for `Baton live checks passed` once per Blender version.
 
-The [fixture](../tools/live.py) creates a quad, a rig and four groups. Bone
+To run the [interactive checks](../tools/interactive.py), add `--interactive`
+to the last command. Each run opens a separate Blender window, saves a
+synthetic file in the disposable profile, checks undo and recovery, then
+closes that instance. Leave the test window idle.
+
+The [fixture](../tools/fixtures.py) creates a quad, a rig and four groups. Bone
 order is `root, helper, tip`. Group order is `tip, mask, root, helper`.
 On vertex 2 the probe changes the following weights.
 
@@ -145,6 +150,7 @@ Run the modes separately after building the probe. None sets a timing threshold.
 ```powershell
 python tools/check.py --profile $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --sparse-profile $env:BLENDER_45 $env:BLENDER_51
+python tools/check.py --interactive --sparse-profile $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --memory $env:BLENDER_45 $env:BLENDER_51
 python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 ```
@@ -152,8 +158,9 @@ python tools/check.py --batch-profile $env:BLENDER_45 $env:BLENDER_51
 `--profile` times [triangle capture and matching checks](PERFORMANCE.md#authoring-capture-and-verification),
 then compares Python and native membership packing and scalar
 and batched writes on the same [50k and 100k meshes](PERFORMANCE.md).
-`--sparse-profile` isolates [sparse extraction](MEMORY.md#background-weight-extraction)
-on the 200k keyed grid with full and vertex-only BMesh inputs.
+`--sparse-profile` isolates [sparse extraction](MEMORY.md#sparse-weight-extraction)
+on the 200k keyed grid with full and vertex-only BMesh inputs. Adding
+`--interactive` runs the profile in Blender's UI event loop.
 `--memory` launches a new process per [mesh and membership reader](MEMORY.md)
 and records Windows process counters through checked application.
 `--batch-profile` measures [three targets and one guarded source](PERFORMANCE.md#batch-measurements)

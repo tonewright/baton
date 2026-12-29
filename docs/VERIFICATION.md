@@ -11,7 +11,7 @@ both the BMesh and direct membership readers. All fixtures are synthetic.
 The [runner](../tools/check.py) installs the same ZIP in a fresh profile for
 each Blender version. It creates separate resource, config, script, extension
 and data directories before startup. The probe checks the profile paths,
-module origins, background mode and offline state. It uses factory settings
+module origins, requested UI or background mode and offline state. It uses factory settings
 with automatic script execution disabled.
 
 ## Automated checks
@@ -23,6 +23,7 @@ with automatic script execution disabled.
 | [Recovery](../tests/recovery.rs) | 729 sparse weight transitions against a dense reference, interrupted batches in both directions, malformed rows and write journals |
 | [Package](../tools/test_package.py) | ZIP contents, native DLL match, licenses, ABI tag, wheel metadata and RECORD hashes |
 | [Live Blender](../tools/live.py) | Original and evaluated meshes, buffer ownership, packed and scalar batches, preflight, readback and rollback |
+| [Interactive Blender](../tools/interactive.py) | Saved state, selection, temporary IDs, undo and redo, guarded edits and recovery in the UI event loop |
 | [Transactions](../tools/transactions.py) | Three targets, source guards, selection, nested writes, group ownership and conflicts during recovery |
 
 [CI](../.github/workflows/check.yml) runs the Rust, documentation and package
@@ -75,6 +76,7 @@ checks. Run the [Blender tests](INTEGRATION.md#run-the-probe) separately.
 
 Test your extension's undo boundary, file reloads, handlers, additional
 input checks and representative workloads. Evaluated meshes remain read-only.
-The probe does not cover interactive use, production assets or other platforms.
+The interactive probe uses a factory UI and synthetic operators. It does
+not cover production assets, third-party add-ons or other platforms.
 The [coexistence tests](../example/COEXISTENCE.md) use the same Baton revision
 in both modules. See the [release checklist](../RELEASING.md) before distribution.

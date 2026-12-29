@@ -68,7 +68,7 @@ BMesh throughout the transaction, use one `baton.Adapter(native, low_memory=True
 for capture and writes. Both readers sort memberships by group and read
 topology from the requested mesh.
 
-For [eligible background captures](MEMORY.md#background-weight-extraction)
+For [eligible UI and background captures](MEMORY.md#sparse-weight-extraction)
 Baton populates the BMesh from a temporary mesh containing only vertices
 and their group data. The copy operator can update Blender's dependency
 graph. Baton runs it only during a fresh original capture, before collecting
