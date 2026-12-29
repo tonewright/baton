@@ -154,6 +154,95 @@ def interrupt_at(method, plans, stop, *, guards=(), prefix=None):
     assert r.statuses == ("restored",) * len(started) + ("untouched",) * (len(plans) - len(started)), r
 
 
+def staging(adapter, fixture, rig, weights, other):
+    """Keep immutable donor data, check live inputs at each review boundary."""
+    donor, second, *targets = [fixture(rig) for _ in range(5)]
+    data = adapter.capture(donor, selection=True)
+    selection = data["selection"]
+    guard = adapter.guard(data)
+    foreign = other.read_guard(data)
+    expected = native.inspect(data)[0]
+    data["positions"].fill(99)
+    data["weights"][0] = 0.
+    del data
+    assert native.inspect_guard(guard) == expected
+    guards = [(donor, guard, selection), (second, adapter.guard(adapter.capture(second)))]
+    plans = [(ob, native.prepare(adapter.capture(ob))[0]) for ob in targets]
+    original = [weights(ob) for ob in targets]
+    untouched = ("untouched",) * len(targets)
+
+    with (patch.object(adapter, "capture", side_effect=AssertionError),
+          patch.object(baton.bmesh, "new", side_effect=AssertionError),
+          patch.object(baton, "_write", side_effect=AssertionError)):
+        for reader in baton._Reader:
+            with patch.object(adapter, "_reader", reader):
+                adapter.check_guard(donor, guard, selection=selection)
+                adapter.preflight(*plans[0], guards=guards)
+                with patch.object(adapter, "_check", wraps=adapter._check) as check:
+                    assert adapter.preflight_many(plans, guards=guards) is None
+                    assert check.call_count == len(plans) + len(guards)
+                    assert [c.args[0] for c in check.call_args_list if c.kwargs.get("guard")] == [donor, second]
+                second.vertex_groups["mask"].add([0], 0.75, "REPLACE")
+                r = failure("stale", adapter.preflight_many, plans, guards=guards)
+                assert r.guard_index == 1 and r.index is None and r.statuses == untouched
+                assert "source changed" in r.cause[1]
+                second.vertex_groups["mask"].add([0], 0.125, "REPLACE")
+        # A matching streamed check never repacks sparse exchange columns.
+        with patch.object(baton, "_columns", side_effect=AssertionError):
+            adapter.check_guard(donor, guard)
+            adapter.preflight_many(plans, guards=guards)
+            with patch.object(baton._Reader, "check", side_effect=ValueError("capture", "read failed")):
+                r = failure("capture", adapter.check_guard, donor, guard)
+                assert r.guard_index == 0 and not r.statuses
+        failure("empty", adapter.preflight_many, [])
+        failure("direction", adapter.preflight_many, [], "revert", guards=guards)
+        failure("empty", adapter.apply_many, [], guards=guards)
+        failure("alias", adapter.preflight_many, plans, guards=guards + guards[:1])
+        failure("alias", adapter.preflight, *plans[0], guards=[(targets[0], guard)])
+        failure("selection", adapter.check_guard, donor, guard, selection=object())
+        failure("guard_type", adapter.check_guard, donor, foreign)
+        selected = donor.data.vertices[0].select
+        donor.data.vertices[0].select = not selected
+        r = failure("stale", adapter.check_guard, donor, guard, selection=selection)
+        assert r.guard_index == 0 and r.statuses == ()
+        donor.data.vertices[0].select = selected
+        targets[-1].location.z += 1
+        r = failure("stale", adapter.preflight_many, plans, guards=guards)
+        assert r.index == len(plans) - 1 and r.statuses == untouched
+        targets[-1].location.z -= 1
+        # A graph flush can change the donor or attempt a nested transaction.
+        nested = []
+
+        def on_update(*_):
+            if not nested:
+                try:
+                    adapter.check_guard(donor, guard)
+                except ValueError as exc:
+                    nested.append(exc.args[0])
+                donor.vertex_groups["mask"].add([0], 0.75, "REPLACE")
+
+        handlers = bpy.app.handlers.depsgraph_update_post
+        handlers.append(on_update)
+        try:
+            targets[0].data.update()
+            r = failure("stale", adapter.preflight, *plans[0], guards=guards)
+            assert nested == ["nested"] and r.guard_index == 0 and r.statuses == ("untouched",)
+        finally:
+            handlers.remove(on_update)
+            donor.vertex_groups["mask"].add([0], 0.125, "REPLACE")
+        # A completed preflight must not mask a later source change.
+        adapter.preflight_many(plans, guards=guards)
+        donor.vertex_groups["tip"].remove([3])  # explicit zero
+        r = failure("stale", adapter.apply_many, plans, guards=guards)
+        assert r.guard_index == 0 and r.statuses == untouched
+        donor.vertex_groups["tip"].add([3], 0., "REPLACE")
+    assert [weights(ob) for ob in targets] == original
+    adapter.apply_many(plans, guards=guards)
+    adapter.preflight_many(plans, "revert", guards=guards)
+    adapter.revert_many(plans, guards=guards)
+    assert [weights(ob) for ob in targets] == original
+
+
 def batch(adapter, fixture, rig, weights, other):
     assert native.COORDINATED_EDITS == native.GROUP_PLANS == 1
     source = fixture(rig)
@@ -475,9 +564,43 @@ def profile(rig, large, counters, case):
 
     if case == "batch-bmesh":
         # Keep the extra timing runs outside the process peak measurements.
+        compare_staging(adapter, targets, guards)
         compare_writers(adapter, targets, guards)
         for mesh, original in inputs:
             large["verify"](adapter.capture(mesh), original)
+
+
+def compare_staging(adapter, targets, guards):
+    """Compare separate review actions with one synchronous batch review."""
+    from statistics import median
+    from time import perf_counter
+
+    def recapture():
+        for ob, plan, selection in targets:
+            for source, guard, evidence in guards:
+                guard.check(adapter.capture(source))
+                evidence.check(source)
+            adapter.preflight(ob, plan, selection=selection)
+
+    def streamed():
+        for ob, plan, selection in targets:
+            adapter.preflight(ob, plan, selection=selection, guards=guards)
+
+    def grouped():
+        adapter.preflight_many(targets, guards=guards)
+
+    methods = (recapture, streamed, grouped)
+    samples = {method: [] for method in methods}
+    for method in methods:
+        method()
+    # Give each method the same number of turns in each position.
+    for i in range(len(methods)):
+        order = methods[i:] + methods[:i]
+        for method in (*order, *reversed(order)):
+            start = perf_counter()
+            method()
+            samples[method].append((perf_counter() - start) * 1000)
+    print("Preflight median ms", {m.__name__: round(median(v), 1) for m, v in samples.items()}, flush=True)
 
 
 def compare_writers(adapter, targets, guards):

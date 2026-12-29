@@ -52,6 +52,43 @@ Apply. The native `check_target` method ignores weights and cannot authorize
 Revert. Use the batch methods even for one mesh if a write depends on
 selection or source guards.
 
+## Stage several edits from one source
+
+Capture the donor once and keep its guard with the review. Pass that guard
+to the [native planner](INTEGRATION.md#share-a-reviewed-donor) so it can
+share the reviewed snapshot. Release the capture dictionary as soon as the
+planner and guard have everything they need.
+
+```python
+data = adapter.capture(source, selection=True)
+guard, evidence = adapter.guard(data), data["selection"]
+del data
+guards = [(source, guard, evidence)]
+
+# Before reusing a donor in a later preview
+adapter.check_guard(source, guard, selection=evidence)
+
+# When staging one target
+adapter.preflight(target, edit, selection=target_selection, guards=guards)
+
+# When checking a whole set of plans in one action
+adapter.preflight_many(items, guards=guards)
+```
+
+Choose the check for the current action. Each call flushes the dependency
+graph and checks the live originals. A grouped preflight checks each
+distinct guard once in that graph revision. Supply each dependency once.
+For a source-only check of multiple donors, use
+`adapter.preflight_many([], guards=guards)` with the default direction.
+Do not combine separate user actions or cache a successful check. Pass the
+same guards to Apply and Revert, which repeat their own checks. On source
+drift discard the dependent previews. A source-only failure has no target
+statuses and identifies the failing guard with `guard_index`.
+
+These methods require the new adapter. The version 1 coordinated edits
+flag alone does not imply support. Older wheels can check via full weight
+columns. Native sharing requires rebuilding the consumer against the new crate.
+
 ## Edit several meshes
 
 This example uses the [probe's](../example/src/lib.rs) synthetic swap. Supply

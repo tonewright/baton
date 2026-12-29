@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Added [guarded staging](docs/TRANSACTIONS.md#stage-several-edits-from-one-source)
+  with `Adapter.check_guard`, guarded `preflight` and `preflight_many`.
+  Native planners can share the validated donor through `ReadGuard::snapshot`.
+  Apply and Revert still verify the live inputs at each write boundary.
+
 - Accelerated ordinary original-mesh capture with dependency graph handlers
   on the [qualified Windows builds](docs/INTEGRATION.md#native-deform-reader).
   The default adapter writes sorted sparse rows directly into owned

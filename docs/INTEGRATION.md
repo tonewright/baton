@@ -94,6 +94,19 @@ your own `prepare` function and expose your product API version.
    `baton::python::CheckedEdit`. Map errors with `baton::python::diagnostic`.
    The probe adds two timing values to its return tuple for measurement.
 
+#### Share a reviewed donor
+
+For a source used by several plans, accept a `&baton::python::ReadGuard`
+from your module in the PyO3 entry point. Call `guard.snapshot()` to get an
+`Arc<Snapshot>` before detaching, as in the [probe](../example/src/lib.rs).
+This shares the validated original with the guard. No Blender handle or
+Python buffer crosses into the planner. Continue to capture and validate
+each writable target separately.
+
+The shared value identifies the reviewed input only. Use
+[guarded staging](TRANSACTIONS.md#stage-several-edits-from-one-source)
+for every new Blender action and keep selection evidence separately.
+
 ### 3. Package and apply
 
 Copy `baton.py` beside [your extension initializer](../example/__init__.py).

@@ -11,6 +11,7 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rows::{check_live, check_rows};
+use std::sync::Arc;
 
 /// Convert an exchange error to Python's `ValueError(code, detail)`.
 pub fn diagnostic(Error(code, detail): Error) -> PyErr {
@@ -88,8 +89,18 @@ pub fn register(module: &Bound<'_, PyModule>) -> PyResult<()> {
     module.add_class::<CheckedEdit>()
 }
 
+/// A validated, owned source revision shared by checks and consumer plans.
+/// A guard describes the reviewed input, never a promise about the live scene.
 #[pyclass(frozen)]
-struct ReadGuard(Snapshot);
+pub struct ReadGuard(Arc<Snapshot>);
+
+impl ReadGuard {
+    /// Share the immutable original without copying its geometry or weights.
+    /// Recheck the guard in Blender at each staging and transaction boundary.
+    pub fn snapshot(&self) -> Arc<Snapshot> {
+        Arc::clone(&self.0)
+    }
+}
 
 #[pyfunction]
 fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
@@ -100,7 +111,7 @@ fn read_guard(data: &Bound<'_, PyAny>) -> PyResult<ReadGuard> {
             "guard the original source".into(),
         )));
     }
-    Ok(ReadGuard(s))
+    Ok(ReadGuard(Arc::new(s)))
 }
 
 #[pymethods]

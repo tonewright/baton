@@ -551,6 +551,11 @@ class Adapter:
                 # differences. A detected mismatch can never authorize a write.
                 state["offsets"], state["members"], state["weights"] = _columns(
                     ob.data.vertices, pack=self._pack)
+            except ValueError as exc:
+                # Match ReadGuard.check for source drift on the streamed path.
+                if guard and exc.args and exc.args[0] == "stale":
+                    raise ValueError("stale", "source changed, repeat review") from exc
+                raise
             except (ReferenceError, RuntimeError, AttributeError, OverflowError, TypeError) as exc:
                 raise ValueError("capture", f"refresh the mesh and rig ({exc})") from exc
 
@@ -583,14 +588,22 @@ class Adapter:
             raise ValueError("direction", "choose apply, revert or create_groups")
         return direction == "revert"
 
-    def preflight(self, ob, edit, direction="apply", *, selection=None):
+    def preflight(self, ob, edit, direction="apply", *, selection=None, guards=()):
         """Check the exact write precondition without changing memberships."""
-        _run(self, [(ob, edit, selection)], (), direction, dry=True)
+        self.preflight_many([(ob, edit, selection)], direction, guards=guards)
+
+    def preflight_many(self, items, direction="apply", *, guards=()):
+        """Check staged targets and their sources together without reserving a write."""
+        _run(self, items, guards, direction, dry=True)
 
     def guard(self, data):
         """Freeze the exchange data used for review, before releasing the input."""
         _main()
         return self._native.read_guard(data)
+
+    def check_guard(self, ob, guard, *, selection=None):
+        """Compare a live original to a reviewed source without recapturing it."""
+        self.preflight_many((), guards=[(ob, guard, selection)])
 
     def apply(self, ob, edit):
         """Check, apply and verify a single plan on the main thread."""
@@ -933,8 +946,10 @@ def _transaction(adapter, items, guards, direction, dry):
         guard_index = None
 
     try:
-        if not items:
+        if not items and not (dry and guards):
             raise ValueError("empty", "choose at least one target")
+        if not items and direction != "apply":
+            raise ValueError("direction", "a source-only check has no edit direction")
         for index, item in enumerate(items):
             ob, edit, selection = _item(*item)
             steps.append(_Step(adapter, ob, edit, direction, selection, dry))
@@ -961,6 +976,8 @@ def _transaction(adapter, items, guards, direction, dry):
             steps[index].begin()
         index = None
         sources()
+        if not steps:
+            return  # Source-only preflight. Never enter the write path.
         index = 0
         steps[0].begin()
         if dry:

@@ -238,6 +238,13 @@ an owned guard, three edits and selection evidence. It applies the swap,
 reverts it, then interrupts a second application in the third target.
 It checks all four meshes against independent dense rows after recovery.
 
+After recording memory peaks, the default capture run also compares
+preflight of the same three plans. It times a fresh source capture and
+comparison per target, a streamed guard per target and one grouped
+preflight. The last case represents a single synchronous review. Each
+method runs once to warm up and six times in rotating order. The timings
+exclude initial planning, Apply and Revert.
+
 Apply still takes 14 captures on this fixture. It checks all targets
 before writing, checks the guard and each target before its write, reads
 each one back and verifies the batch. With external graph handlers the
