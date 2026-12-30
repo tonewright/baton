@@ -1,9 +1,9 @@
 # Reporting a security issue
 
-Use **Report a vulnerability** on [Baton's Security page](https://github.com/tonewright/baton/security)
-when available. Otherwise, contact a maintainer privately or open an issue
-asking only for a private contact. Anyone with repository access can read
-issue text. Keep sensitive details out of public issues, patches and logs.
+On the [Security page](https://github.com/tonewright/baton/security), choose **Report a vulnerability**.
+If the button is unavailable, follow
+[Tonewright’s reporting instructions](https://github.com/tonewright/.github/blob/main/SECURITY.md) to request a private contact.
+Keep sensitive details out of public issues, patches and logs.
 
 Include the affected revision, platform, Blender and Python versions,
 impact and a minimal synthetic reproduction. Remove identifying paths,
